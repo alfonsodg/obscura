@@ -33,7 +33,10 @@ impl RobotsCache {
 
     pub fn parse_and_store(&self, domain: &str, body: &str, our_agent: &str) {
         let rules = parse_robots_txt(truncate_body(body), our_agent);
-        let mut cache = self.cache.write().unwrap();
+        let mut cache = self
+            .cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if cache.rules.insert(domain.to_string(), rules).is_none() {
             cache.order.push_back(domain.to_string());
         }
@@ -47,15 +50,26 @@ impl RobotsCache {
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.cache.read().unwrap().rules.len()
+        self.cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .rules
+            .len()
     }
 
     pub fn contains(&self, origin: &str) -> bool {
-        self.cache.read().unwrap().rules.contains_key(origin)
+        self.cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .rules
+            .contains_key(origin)
     }
 
     pub fn is_allowed(&self, domain: &str, path: &str) -> bool {
-        let cache = self.cache.read().unwrap();
+        let cache = self
+            .cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let rules = match cache.rules.get(domain) {
             Some(r) => r,
             None => return true,
@@ -375,5 +389,30 @@ mod tests {
         cache.parse_and_store("big.test", &body, "Obscura");
         assert!(!cache.is_allowed("big.test", "/early"));
         assert!(cache.is_allowed("big.test", "/late"));
+    }
+
+    // A thread that panics while it holds the lock poisons it for everyone.
+    // The cache only holds parsed rules, so readers and writers keep answering
+    // with them instead of panicking and taking the whole browser down.
+    #[test]
+    fn a_poisoned_lock_still_answers() {
+        let cache = std::sync::Arc::new(RobotsCache::new());
+        cache.parse_and_store("poison.test", "User-agent: *\nDisallow: /private\n", "Obscura");
+
+        let poisoner = {
+            let cache = std::sync::Arc::clone(&cache);
+            std::thread::spawn(move || {
+                let _guard = cache.cache.write().unwrap();
+                panic!("poison the lock on purpose");
+            })
+        };
+        assert!(poisoner.join().is_err(), "the thread must have panicked");
+
+        assert!(cache.contains("poison.test"));
+        assert!(!cache.is_allowed("poison.test", "/private"));
+        assert!(cache.is_allowed("poison.test", "/public"));
+        cache.parse_and_store("other.test", "User-agent: *\n", "Obscura");
+        assert!(cache.contains("other.test"));
+        assert_eq!(cache.len(), 2);
     }
 }
