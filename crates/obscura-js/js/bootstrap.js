@@ -18961,6 +18961,12 @@ globalThis.Worker = class Worker {
       },
       console: globalThis.console,
       performance: globalThis.performance,
+      // A worker global has no DOM. `with (scope)` only shadows the page
+      // globals that exist as properties of the scope, so an own `undefined`
+      // binding is what keeps a bare `document` or `window` in worker code
+      // from resolving to the page's.
+      document: undefined,
+      window: undefined,
     };
     _markNative(Object.getOwnPropertyDescriptor(scope, 'location').get);
     Object.defineProperty(scope, 'Request', {value:class Request extends RequestImpl {

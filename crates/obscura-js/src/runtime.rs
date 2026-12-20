@@ -30996,4 +30996,45 @@ mod tests {
             "label association must follow the HTML labelable-element rules"
         );
     }
+
+    // `with (scope)` only shadows the page globals that are properties of the
+    // worker scope, so a bare `document` or `window` used to resolve to the
+    // page's and leak the DOM into worker code.
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_scope_shadows_the_page_document_and_window() {
+        let mut rt = setup_runtime("<html><body><p id=\"page\">page</p></body></html>");
+        rt.execute_script(
+            "worker-no-page-dom",
+            r#"
+            globalThis.__workerReplies = [];
+            const source = `
+                let pageElement;
+                try { pageElement = document.getElementById('page') !== null; }
+                catch (error) { pageElement = error.name; }
+                postMessage({
+                    document: typeof document,
+                    window: typeof window,
+                    viaSelf: typeof self.document + '/' + typeof self.window,
+                    pageElement,
+                });
+            `;
+            const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
+            const worker = new Worker(url);
+            worker.onmessage = event => {
+                __workerReplies.push(event.data);
+                worker.terminate();
+                URL.revokeObjectURL(url);
+            };
+        "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__workerReplies").unwrap(),
+            serde_json::json!([{
+                "document": "undefined", "window": "undefined",
+                "viaSelf": "undefined/undefined", "pageElement": "TypeError",
+            }])
+        );
+    }
 }
