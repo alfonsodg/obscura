@@ -958,9 +958,12 @@ pub(crate) async fn dispatch_with_deferred(
         }
         // Accepted but no-op. Puppeteer's FrameManager.initialize calls
         // Audits.enable on connect — refusing it breaks puppeteer.connect()
-        // before any user code runs.
+        // before any user code runs. Console, Database, DOMStorage and
+        // IndexedDB are enabled the same way by clients that walk the
+        // full Chrome domain list.
         "Log" | "Performance" | "Security" | "CSS" | "ServiceWorker" | "Inspector" | "Debugger"
-        | "Profiler" | "HeapProfiler" | "Overlay" | "Audits" => Ok(json!({})),
+        | "Profiler" | "HeapProfiler" | "Overlay" | "Audits" | "Console" | "Database"
+        | "DOMStorage" | "IndexedDB" => Ok(json!({})),
         _ => Err(format!("Unknown domain: {}", domain)),
     };
 
@@ -1440,6 +1443,28 @@ mod tests {
             resp.error
         );
         assert_eq!(resp.result, Some(json!({})));
+    }
+
+    // Clients that walk the full Chrome domain list enable these on connect;
+    // refusing them fails the session before any user code runs.
+    #[tokio::test]
+    async fn console_and_storage_domains_return_empty_success() {
+        let mut ctx = CdpContext::new();
+        for method in [
+            "Console.enable",
+            "Console.disable",
+            "Database.enable",
+            "DOMStorage.enable",
+            "IndexedDB.enable",
+        ] {
+            let resp = dispatch(&req(method), &mut ctx).await;
+            assert!(
+                resp.error.is_none(),
+                "{method} should not error: {:?}",
+                resp.error
+            );
+            assert_eq!(resp.result, Some(json!({})), "{method}");
+        }
     }
 
     // Playwright sends Page.setBypassCSP for every new page of a context
