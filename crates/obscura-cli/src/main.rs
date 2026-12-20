@@ -1,5 +1,6 @@
 mod batch;
 mod identity;
+mod inspect;
 #[cfg(feature = "webdriver")]
 mod webdriver;
 
@@ -241,6 +242,15 @@ enum Command {
 
         #[arg(long, short)]
         quiet: bool,
+    },
+
+    /// Print a diagnostics report for one page: navigation, DOM counts,
+    /// semantic HTML, meta tags, accessibility, JavaScript errors, console.
+    Inspect {
+        url: String,
+
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
     },
 
     Mcp {
@@ -935,6 +945,21 @@ async fn run_cli() -> anyhow::Result<()> {
                 global_user_agent.clone(),
                 stealth_platform,
             )
+            .await?;
+        }
+        Some(Command::Inspect { url, timeout }) => {
+            validate_optional_proxy(global_proxy.as_deref())?;
+            inspect::run_inspect(inspect::InspectOptions {
+                url,
+                timeout_secs: timeout,
+                proxy: global_proxy.clone(),
+                user_agent: global_user_agent.clone(),
+                storage_dir: global_storage_dir.clone(),
+                stealth,
+                platform: stealth_platform,
+                allow_private_network: args.allow_private_network,
+                obey_robots,
+            })
             .await?;
         }
         Some(Command::Mcp {
