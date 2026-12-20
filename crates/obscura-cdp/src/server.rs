@@ -1206,6 +1206,7 @@ pub fn discovery_endpoint(head: &str) -> Option<&'static str> {
         Some("/json/version" | "/json/version/") => Some("version"),
         Some("/json" | "/json/" | "/json/list" | "/json/list/") => Some("list"),
         Some("/json/protocol" | "/json/protocol/") => Some("protocol"),
+        Some("/health" | "/health/") => Some("health"),
         _ => None,
     }
 }
@@ -1294,6 +1295,7 @@ fn handle_http_json_blocking(
         "protocol" => {
             serde_json::to_string_pretty(&json!({ "version": { "major": "1", "minor": "3" } }))?
         }
+        "health" => serde_json::to_string_pretty(&json!({ "status": "ok" }))?,
         _ => "{}".to_string(),
     };
 
