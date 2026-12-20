@@ -310,6 +310,16 @@ pub struct Page {
     navigation_timing: NavigationTiming,
     pending_load_deadline: Option<tokio::time::Instant>,
     navigation_blocked: bool,
+    /// `true` once the current navigation committed a document that is parsed,
+    /// has run its own scripts and has dispatched DOMContentLoaded. A deadline
+    /// that expires after this point has a usable document to return, so it
+    /// must not reject a page that is only waiting on load-delaying dynamic
+    /// scripts (issue #40, defect 5).
+    document_usable: bool,
+    /// `true` once the current document dispatched its `load` event. A
+    /// cancelled navigation finishes the pending load event without waiting
+    /// again, and never dispatches it a second time.
+    load_event_dispatched: bool,
     /// Optional page-scoped ceiling for an end-to-end navigation. Automation
     /// frontends set this from their request timeout so a caller asking for a
     /// 50-second navigation is not silently cut off by the process default.
@@ -376,6 +386,18 @@ const DEFAULT_NAVIGATION_TIMEOUT_MS: u64 = 30_000;
 /// The first navigation counts. The low default stops a page that resets
 /// `location` on every load.
 const DEFAULT_NAVIGATION_CHAIN_LIMIT: usize = 10;
+
+/// Longest `<meta http-equiv="Refresh">` delay, in seconds, that a navigation
+/// still follows. A declarative refresh is a redirect for a fetcher: the stub
+/// document carries nothing to render, so a delay at or below this limit is
+/// followed as soon as the document is parsed and a longer one is left alone
+/// as an interstitial. A refresh without a delay counts as 0.
+pub const MAX_META_REFRESH_DELAY_SECONDS: u64 = 5;
+
+/// Maximum number of `<meta http-equiv="Refresh">` hops one navigation
+/// follows. A refresh loop (A refreshes to B, B refreshes back to A) stops
+/// here and keeps the last document instead of spinning forever.
+pub const MAX_META_REFRESH_HOPS: usize = 5;
 
 fn default_navigation_timeout() -> std::time::Duration {
     navigation_timeout_from_env_value(std::env::var("OBSCURA_NAV_TIMEOUT_MS").ok().as_deref())
@@ -1479,6 +1501,8 @@ impl Page {
             navigation_timing: NavigationTiming::default(),
             pending_load_deadline: None,
             navigation_blocked: false,
+            document_usable: false,
+            load_event_dispatched: false,
             navigation_timeout: None,
             navigation_chain_limit: None,
             history: Vec::new(),
@@ -3863,6 +3887,10 @@ impl Page {
                 js.record_navigation_timing("domContentLoadedEventEnd");
             }
         }
+        // Parsing, the document's own script phase and DOMContentLoaded are
+        // done: the document is usable from here on, even when load-delaying
+        // dynamic scripts are still pending.
+        self.document_usable = true;
         if defer_load_event {
             self.pending_load_deadline = Some(script_deadline);
         } else {
@@ -3901,6 +3929,7 @@ impl Page {
         if completed.is_ok() {
             js.record_navigation_timing("loadEventEnd");
         }
+        self.load_event_dispatched = true;
     }
 
     #[cfg(feature = "render")]
@@ -3964,15 +3993,43 @@ impl Page {
         content_type: Option<&str>, referrer: &str, initiator: Option<&Url>,
     ) -> Result<(), PageError> {
         self.navigation_blocked = false;
+        // A new navigation starts over: nothing is usable until its own
+        // document is parsed, so a deadline that expires during the fetch or
+        // the script phase before that still fails the navigation.
+        self.document_usable = false;
+        self.load_event_dispatched = false;
         let timeout = self.navigation_timeout();
         let progress = DocumentProgress::default();
         let outcome = tokio::time::timeout(timeout,
             self.navigate_with_wait_post_inner(url, wait, method, body, content_type, referrer, initiator, &progress)).await;
         let expired = outcome.is_err();
-        let mut result = outcome.unwrap_or_else(|_| {
-            self.lifecycle = LifecycleState::Failed;
-            Err(PageError::NetworkError(format!("navigation exceeded {}ms deadline", duration_millis_u64(timeout))))
-        });
+        let mut result = match outcome {
+            Ok(result) => result,
+            Err(_) if self.document_usable => {
+                // The cancelled future had already committed a document whose
+                // parse and own script phase finished, so the page is usable
+                // and only load-delaying dynamic scripts (or the post-load work
+                // that follows them) were still running. Keep that document
+                // instead of rejecting it (issue #40, defect 5).
+                tracing::warn!(
+                    "navigation deadline reached with a usable document; returning it with load-delaying scripts still pending"
+                );
+                if !self.load_event_dispatched {
+                    // An expired deadline makes the load-delaying drive return
+                    // at once, so this only dispatches the pending load event.
+                    self.finish_load_event(tokio::time::Instant::now()).await;
+                }
+                self.lifecycle = LifecycleState::Loaded;
+                Ok(())
+            }
+            Err(_) => {
+                self.lifecycle = LifecycleState::Failed;
+                Err(PageError::NetworkError(format!(
+                    "navigation exceeded {}ms deadline",
+                    duration_millis_u64(timeout)
+                )))
+            }
+        };
         if result.is_err() {
             if let Some(interrupted) = progress.take().filter(|document|
                 expired || document.cause == DocumentInterruption::BodyTimeout)
@@ -4010,6 +4067,8 @@ impl Page {
         self.suspended_started_script_ids.clear();
         self.suspended_cdp_object_state = obscura_js::runtime::CdpObjectState::default();
         self.dom = Some(dom);
+        self.document_usable = false;
+        self.load_event_dispatched = false;
         self.lifecycle = LifecycleState::Failed;
         self.document_timeline_origin = std::time::Instant::now();
         self.navigation_timing.record("domLoading");
@@ -4389,6 +4448,7 @@ impl Page {
         let mut document_referrer = initial_referrer.to_string();
         let mut document_initiator = initial_initiator.cloned();
         let chain_limit = self.navigation_chain_limit();
+        let mut refresh_hops = 0usize;
         for chain in 0..chain_limit {
             self.navigate_single(
                 &current_url,
@@ -4446,9 +4506,88 @@ impl Page {
                 }
                 continue;
             }
+            // A declarative `<meta http-equiv="Refresh">` is a document-level
+            // redirect: once the document is parsed, a browser resolves the
+            // target against the document URL and navigates to it. Follow it
+            // here, after the page's own queued navigation, so the chain keeps
+            // its single source of truth for the current URL and method.
+            if let Some(refresh_url) = self.meta_refresh_target() {
+                if refresh_hops >= MAX_META_REFRESH_HOPS || chain + 1 >= chain_limit {
+                    // A refresh loop keeps a usable document, so stop and
+                    // return it instead of failing the navigation.
+                    tracing::warn!(
+                        "stopped following meta refresh after {} hop(s), next target {}",
+                        refresh_hops,
+                        refresh_url
+                    );
+                    break;
+                }
+                refresh_hops += 1;
+                tracing::info!(
+                    "meta refresh navigation: {} -> {}",
+                    self.url_string(),
+                    refresh_url
+                );
+                // A declarative refresh is an ordinary document navigation:
+                // no body, no content type, and the document it came from is
+                // the referrer.
+                document_initiator = None;
+                document_referrer = self
+                    .url
+                    .as_ref()
+                    .and_then(|source| {
+                        Url::parse(&refresh_url)
+                            .ok()
+                            .map(|target| navigation_referrer(source, &target))
+                    })
+                    .unwrap_or_default();
+                current_url = refresh_url;
+                current_method = "GET".to_string();
+                current_body.clear();
+                current_content_type = None;
+                continue;
+            }
             break;
         }
         Ok(())
+    }
+
+    /// The `<meta http-equiv="Refresh">` target of the committed document,
+    /// resolved against the document base URL, or `None` when the document has
+    /// no refresh worth following.
+    ///
+    /// A browser runs the shared declarative refresh steps after parsing, so
+    /// the target is resolved here once the document is committed: relative and
+    /// quoted URLs join the document URL, only `http`/`https` targets are
+    /// followed, and a refresh whose delay is longer than
+    /// [`MAX_META_REFRESH_DELAY_SECONDS`] is left alone.
+    fn meta_refresh_target(&self) -> Option<String> {
+        // Only an HTML document carries a declarative refresh.
+        if !matches!(
+            self.content_type.as_str(),
+            "text/html" | "application/xhtml+xml"
+        ) {
+            return None;
+        }
+        let content = self
+            .with_dom(|dom| {
+                dom.query_selector_all("meta[http-equiv]")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|nid| dom.get_node(nid))
+                    .find(|node| {
+                        node.get_attribute("http-equiv")
+                            .is_some_and(|value| value.trim().eq_ignore_ascii_case("refresh"))
+                    })
+                    .and_then(|node| node.get_attribute("content").map(str::to_string))
+            })
+            .flatten()?;
+        let (delay_seconds, raw_url) = parse_meta_refresh_content(&content)?;
+        if delay_seconds > MAX_META_REFRESH_DELAY_SECONDS as f64 {
+            return None;
+        }
+        let target = self.resolve_base_url()?.join(raw_url).ok()?;
+        matches!(target.scheme(), "http" | "https").then(|| target.to_string())
     }
 
     async fn navigate_single(
@@ -4465,6 +4604,9 @@ impl Page {
     ) -> Result<(), PageError> {
         let url = Url::parse(url_str).map_err(|e| PageError::InvalidUrl(e.to_string()))?;
         self.navigation_timing = NavigationTiming::default();
+        // A new document starts over: nothing is usable until it is parsed.
+        self.document_usable = false;
+        self.load_event_dispatched = false;
 
         // The previous document's background loads end with the document.
         self.retire_render_resources();
@@ -4779,10 +4921,28 @@ impl Page {
         .await;
         // A terminated synchronous V8 script can return without yielding to Tokio's timeout.
         if tokio::time::Instant::now() >= deadline {
-            self.lifecycle = LifecycleState::Failed;
-            return Err(PageError::NetworkError(format!(
-                "navigation exceeded {}ms deadline", duration_millis_u64(self.navigation_timeout())
-            )));
+            if !self.document_usable {
+                self.lifecycle = LifecycleState::Failed;
+                return Err(PageError::NetworkError(format!(
+                    "navigation exceeded {}ms deadline",
+                    duration_millis_u64(self.navigation_timeout())
+                )));
+            }
+            // The document parsed, ran its own scripts and fired
+            // DOMContentLoaded; only load-delaying dynamic scripts were still
+            // pending when the budget ran out. Return that document instead of
+            // rejecting it (issue #40, defect 5). No budget is left for frames,
+            // resource warmup or a network-idle wait.
+            tracing::warn!(
+                "navigation deadline reached with load-delaying dynamic scripts still pending; returning the usable document"
+            );
+            self.context.save_local_storage();
+            self.lifecycle = if self.load_event_dispatched {
+                LifecycleState::Loaded
+            } else {
+                LifecycleState::DomContentLoaded
+            };
+            return Ok(());
         }
         // The document's own scripts are the common source of storage writes,
         // so the profile is flushed once they have run, not before.
@@ -4968,6 +5128,8 @@ impl Page {
         self.dom = Some(parse_html(
             "<html><head></head><body></body></html>",
         ));
+        self.document_usable = false;
+        self.load_event_dispatched = false;
         self.title = String::new();
         self.content_type.clear();
         self.lifecycle = LifecycleState::Loaded;
@@ -14439,6 +14601,45 @@ impl From<ObscuraNetError> for PageError {
     fn from(e: ObscuraNetError) -> Self {
         PageError::NetworkError(e.to_string())
     }
+}
+
+/// Parse a `<meta http-equiv="Refresh">` `content` value into its delay in
+/// seconds and its target URL, following the HTML shared declarative refresh
+/// steps: an optional delay of ASCII digits, an optional `,` or `;` separator,
+/// the `url` keyword with an optional `=`, and a target that may be wrapped in
+/// matching quotes.
+///
+/// A missing delay is 0. Returns `None` when the value carries no target URL,
+/// because a refresh without one is a reload of the same document.
+fn parse_meta_refresh_content(content: &str) -> Option<(f64, &str)> {
+    let input = content.trim();
+    let delay_len = input
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit() || *byte == b'.')
+        .count();
+    // A missing or unreadable delay is 0.
+    let delay = input[..delay_len].parse::<f64>().unwrap_or(0.0);
+    let mut rest = input[delay_len..].trim_start();
+    rest = rest
+        .strip_prefix(',')
+        .or_else(|| rest.strip_prefix(';'))
+        .unwrap_or(rest)
+        .trim_start();
+    // The `url` keyword is required: without it the refresh has no target.
+    if !rest.get(..3)?.eq_ignore_ascii_case("url") {
+        return None;
+    }
+    rest = rest[3..].trim_start();
+    rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    let url = match rest.chars().next() {
+        Some(quote @ ('\'' | '"')) => {
+            let inner = &rest[quote.len_utf8()..];
+            let end = inner.find(quote).unwrap_or(inner.len());
+            inner[..end].trim()
+        }
+        _ => rest.split_ascii_whitespace().next().unwrap_or(""),
+    };
+    (!url.is_empty()).then_some((delay, url))
 }
 
 /// Lowercased MIME type of a Content-Type header, without parameters.
