@@ -1191,6 +1191,16 @@ fn heuristic_cache_lifetime(response: &Response, now: u64, response_delay: Durat
     (!lifetime.is_zero()).then_some(lifetime)
 }
 
+/// The User-Agent to send: the configured one when it is a valid header
+/// value, the shared default otherwise.
+fn header_safe_user_agent(configured: &str) -> &str {
+    if HeaderValue::from_str(configured).is_ok() {
+        configured
+    } else {
+        crate::DEFAULT_USER_AGENT
+    }
+}
+
 /// Derive the sec-ch-ua and sec-ch-ua-platform client-hint header values from a
 /// User-Agent string, using Chromium's per-major-version GREASE algorithm so
 /// both HTTP paths agree with navigator.userAgentData instead of
@@ -1247,9 +1257,7 @@ impl ObscuraHttpClient {
             client: tokio::sync::OnceCell::new(),
             proxy_url: proxy_url.map(|s| s.to_string()),
             cookie_jar,
-            user_agent: RwLock::new(
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".to_string(),
-            ),
+            user_agent: RwLock::new(crate::DEFAULT_USER_AGENT.to_string()),
             accept_language: RwLock::new("en-US,en;q=0.9".to_string()),
             extra_headers: RwLock::new(HashMap::new()),
             interceptor: RwLock::new(None),
@@ -1696,8 +1704,12 @@ impl ObscuraHttpClient {
                 request_callback_fired = true;
             }
 
-            let ua = self.user_agent.read().await.clone();
-            let (sec_ch_ua, sec_ch_ua_platform) = chrome_client_hints(&ua);
+            let configured_ua = self.user_agent.read().await.clone();
+            // A configured User-Agent that cannot be a header value is
+            // replaced by the shared default, and the client hints are
+            // derived from the value that is actually sent.
+            let ua = header_safe_user_agent(&configured_ua);
+            let (sec_ch_ua, sec_ch_ua_platform) = chrome_client_hints(ua);
             let mut headers = HeaderMap::new();
             // Chrome's top-level navigation header order. (reqwest appends
             // accept-encoding/host after these, so accept-encoding lands after
@@ -1716,9 +1728,8 @@ impl ObscuraHttpClient {
             if request.mode == RequestMode::Navigate {
                 headers.insert(HeaderName::from_static("upgrade-insecure-requests"), HeaderValue::from_static("1"));
             }
-            headers.insert(USER_AGENT, HeaderValue::from_str(&ua).unwrap_or_else(|_| {
-                HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36")
-            }));
+            headers.insert(USER_AGENT, HeaderValue::from_str(ua)
+                .unwrap_or_else(|_| HeaderValue::from_static(crate::DEFAULT_USER_AGENT)));
             headers.insert(
                 reqwest::header::ACCEPT,
                 HeaderValue::from_static(request.accept()),
@@ -3827,5 +3838,29 @@ mod proxy_validation_tests {
                 result = tokio::time::timeout(Duration::from_secs(2), requests) => result.unwrap(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod default_user_agent_tests {
+    use super::{header_safe_user_agent, ObscuraHttpClient};
+    use crate::DEFAULT_USER_AGENT;
+
+    #[tokio::test]
+    async fn a_new_client_starts_with_the_shared_default() {
+        let client = ObscuraHttpClient::new();
+        assert_eq!(client.user_agent.read().await.clone(), DEFAULT_USER_AGENT);
+    }
+
+    #[test]
+    fn a_configured_user_agent_is_sent_when_it_is_a_valid_header_value() {
+        assert_eq!(header_safe_user_agent("Obscura/1.0"), "Obscura/1.0");
+        assert_eq!(header_safe_user_agent(DEFAULT_USER_AGENT), DEFAULT_USER_AGENT);
+    }
+
+    #[test]
+    fn an_unusable_user_agent_falls_back_to_the_shared_default() {
+        assert_eq!(header_safe_user_agent("bad\r\nuser-agent"), DEFAULT_USER_AGENT);
+        assert_eq!(header_safe_user_agent("bad\u{0}user-agent"), DEFAULT_USER_AGENT);
     }
 }
