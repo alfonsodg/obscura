@@ -1280,7 +1280,9 @@ impl ObscuraHttpClient {
 
     async fn get_client(&self) -> Result<&Client, ObscuraNetError> {
         self.client.get_or_try_init(|| async {
+            let __g0 = std::time::Instant::now();
             let proxy = self.proxy_url.as_deref().map(reqwest_proxy).transpose()?;
+            eprintln!("PROBE: gc_proxy={:?}", __g0.elapsed());
             let mut builder = Client::builder()
                 // The primary transport stays rustls even when the legacy-tls
                 // feature compiles the native-tls backend in: with both
@@ -1308,9 +1310,12 @@ impl ObscuraHttpClient {
                 builder = builder.proxy(proxy);
             }
 
-            builder
+            let __g1 = std::time::Instant::now();
+            let built = builder
                 .build()
-                .map_err(|err| ObscuraNetError::Network(format!("failed to build HTTP client: {err}")))
+                .map_err(|err| ObscuraNetError::Network(format!("failed to build HTTP client: {err}")));
+            eprintln!("PROBE: gc_build={:?} chain={:?}", __g1.elapsed(), __g1.duration_since(__g0));
+            built
         }).await
     }
 
