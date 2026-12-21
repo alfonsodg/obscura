@@ -2978,7 +2978,7 @@ mod tests {
                 std::future::pending::<()>().await;
                 drop(hanging_script);
             });
-            state.page_mut().set_navigation_timeout(std::time::Duration::from_millis(300));
+            state.page_mut().set_navigation_timeout(std::time::Duration::from_millis(1000));
             let result = match route {
                 "navigate" => tool_navigate(&json!({"url": url}), &mut state).await.map(|_| ()),
                 "click" => {
