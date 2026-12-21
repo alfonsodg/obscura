@@ -36,7 +36,7 @@ psl = "2"
 tracing = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["native-tls"] }
 html5ever = { workspace = true }
 deno_error = "0.7"
 base64 = { workspace = true }
