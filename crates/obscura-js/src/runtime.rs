@@ -21052,6 +21052,24 @@ mod tests {
         let __t3 = std::time::Instant::now();
         let mut rt = ObscuraJsRuntime::new();
         eprintln!("PROBE: rt_new={:?}", __t3.elapsed());
+        {
+            let __t = std::time::Instant::now();
+            let __c = obscura_net::ObscuraHttpClient::with_full_options(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+                None,
+                true,
+            );
+            eprintln!("PROBE: client_ctor={:?}", __t.elapsed());
+            let __t2 = std::time::Instant::now();
+            match __c
+                .fetch(&url::Url::parse(&format!("{base}/plain.png")).unwrap())
+                .await
+            {
+                Ok(r) => eprintln!("PROBE: direct_fetch={:?} status={}", __t2.elapsed(), r.status),
+                Err(e) => eprintln!("PROBE: direct_fetch_err={:?} {e}", __t2.elapsed()),
+            }
+        }
+
         rt.set_dom(parse_html(&format!(
             r#"<img id="image" src="{base}/plain.png">"#
         )));
