@@ -20914,7 +20914,7 @@ mod tests {
             eprintln!("PROBE: client_ctor={:?}", __t.elapsed());
             let __t2 = std::time::Instant::now();
             match __c
-                .fetch(&Url::parse(&format!("{base}/plain.png")).unwrap()url::Url::parse(&format!("{base}/plain.png")).unwrap())
+                .fetch(&url::Url::parse(&format!("{base}/plain.png")).unwrap())
                 .await
             {
                 Ok(r) => eprintln!("PROBE: direct_fetch={:?} status={}", __t2.elapsed(), r.status),
