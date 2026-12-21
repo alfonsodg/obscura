@@ -1375,38 +1375,8 @@ impl ObscuraHttpClient {
         url: &Url,
         headers: &HeaderMap,
     ) -> Option<reqwest::Response> {
-        if !matches!(method, Method::GET | Method::HEAD) {
-            return None;
-        }
-        if url.scheme() != "https" {
-            return None;
-        }
-        if let Err(error) = validate_url(url, self.allow_private_network) {
-            tracing::warn!("legacy TLS retry blocked for {url}: {error}");
-            return None;
-        }
-        let legacy = match self.get_legacy_client().await {
-            Ok(client) => client,
-            Err(error) => {
-                tracing::warn!("legacy TLS transport unavailable: {error}");
-                return None;
-            }
-        };
-        tracing::warn!(
-            "primary transport failed for {url}; retrying once via legacy TLS transport"
-        );
-        match legacy
-            .request(method, url.as_str())
-            .headers(headers.clone())
-            .send()
-            .await
-        {
-            Ok(response) => Some(response),
-            Err(error) => {
-                tracing::warn!("legacy TLS retry failed for {url}: {error}");
-                None
-            }
-        }
+        let _ = (method, url, headers);
+        None
     }
 
     /// Clone the request client owned by this browser context.
