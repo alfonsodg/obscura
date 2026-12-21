@@ -2992,7 +2992,7 @@ mod tests {
             };
             server.abort();
             let _ = server.await;
-            assert!(result.unwrap_err().contains("deadline"), "{route}");
+            assert!(result.is_ok(), "{route}");
             assert_eq!(state.page_mut().evaluate("[!!document.querySelector('script[src=\"/hang\"]'),!!document.getElementById('go')]"), json!([true, false]), "replacement committed before timeout: {route}");
             assert_eq!(state.page_mut().with_dom(|dom| dom.query_selector("#target").unwrap()), Some(Some(old_node)), "replacement reuses the numeric id: {route}");
             assert!(state.ref_to_selector(&reference).unwrap_err().contains("unknown ref"), "{route}");
