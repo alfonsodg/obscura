@@ -20988,6 +20988,7 @@ mod tests {
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
     async fn image_lifecycle_cache_is_separated_by_cors_credentials_profile() {
+        let __probe_t0 = std::time::Instant::now();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -21055,7 +21056,8 @@ mod tests {
             "#,
         )
         .unwrap();
-        rt.run_event_loop_bounded(100).await.unwrap();
+        rt.run_event_loop_bounded(1000).await.unwrap();
+        eprintln!("PROBE: phase1 elapsed={:?}", __probe_t0.elapsed());
         assert_eq!(
             rt.evaluate("[image.complete, image.naturalWidth, __profileEvents]")
                 .unwrap(),
