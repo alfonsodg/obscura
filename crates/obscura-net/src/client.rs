@@ -1925,7 +1925,11 @@ impl ObscuraHttpClient {
             drop(extra_headers);
             let default_form_type = method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
             #[cfg(feature = "legacy-tls")]
-            let retry_headers = headers.clone();
+            let retry_headers = if request.resource_type == ResourceType::Document {
+                Some(headers.clone())
+            } else {
+                None
+            };
             let mut req_builder = self.get_client().await?.request(method.clone(), current_url.as_str())
                 .headers(headers);
 
@@ -1944,9 +1948,9 @@ impl ObscuraHttpClient {
                 Ok(resp) => resp,
                 Err(error) => {
                     #[cfg(feature = "legacy-tls")]
-                    if body.is_none() && request.resource_type == ResourceType::Document {
+                    if let (None, Some(retry_headers)) = (&body, retry_headers.as_ref()) {
                         if let Some(response) = self
-                            .retry_once_via_legacy_tls(method.clone(), &current_url, &retry_headers)
+                            .retry_once_via_legacy_tls(method.clone(), &current_url, retry_headers)
                             .await
                         {
                             response
