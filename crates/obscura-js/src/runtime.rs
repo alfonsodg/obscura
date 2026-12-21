@@ -21099,6 +21099,21 @@ mod tests {
                 .build().unwrap();
             eprintln!("PROBE: pinned_http1opt={:?}", __td.elapsed());
             drop(__e);
+        {
+            static __ONCE: tokio::sync::OnceCell<reqwest::Client> = tokio::sync::OnceCell::const_new();
+            let __tf = std::time::Instant::now();
+            __ONCE.get_or_try_init(|| async {
+                Ok::<reqwest::Client, std::convert::Infallible>(reqwest::Client::builder().use_rustls_tls()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(std::time::Duration::from_secs(30))
+                    .danger_accept_invalid_certs(false)
+                    .http1_allow_obsolete_multiline_headers_in_responses(true)
+                    .dns_resolver(std::sync::Arc::new(obscura_net::SsrfGuardResolver::new(true)))
+                    .build().unwrap())
+            }).await.unwrap();
+            eprintln!("PROBE: oncecell_chain={:?}", __tf.elapsed());
+        }
+
         }
 
         }
