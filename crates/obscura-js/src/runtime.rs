@@ -20912,6 +20912,19 @@ mod tests {
                 true,
             );
             eprintln!("PROBE: client_ctor={:?}", __t.elapsed());
+        {
+            let __t9 = std::time::Instant::now();
+            let __raw = reqwest::Client::builder().use_rustls_tls().build().unwrap();
+            eprintln!("PROBE: raw_pinned_build={:?}", __t9.elapsed());
+            drop(__raw);
+        }
+        {
+            let __t10 = std::time::Instant::now();
+            let __raw2 = reqwest::Client::builder().build().unwrap();
+            eprintln!("PROBE: raw_default_build={:?}", __t10.elapsed());
+            drop(__raw2);
+        }
+
             let __t2 = std::time::Instant::now();
             match __c
                 .fetch(&url::Url::parse(&format!("{base}/plain.png")).unwrap())
