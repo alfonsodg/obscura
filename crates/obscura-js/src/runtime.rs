@@ -21064,6 +21064,43 @@ mod tests {
             let __raw2 = reqwest::Client::builder().build().unwrap();
             eprintln!("PROBE: raw_default_build={:?}", __t10.elapsed());
             drop(__raw2);
+        {
+            let __ta = std::time::Instant::now();
+            let __b = reqwest::Client::builder().use_rustls_tls()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(30))
+                .danger_accept_invalid_certs(false)
+                .http1_allow_obsolete_multiline_headers_in_responses(true)
+                .dns_resolver(std::sync::Arc::new(obscura_net::SsrfGuardResolver::new(true)))
+                .build().unwrap();
+            eprintln!("PROBE: full_chain={:?}", __ta.elapsed());
+            drop(__b);
+        }
+        {
+            let __tb = std::time::Instant::now();
+            let __c2 = reqwest::Client::builder().use_rustls_tls()
+                .dns_resolver(std::sync::Arc::new(obscura_net::SsrfGuardResolver::new(true)))
+                .build().unwrap();
+            eprintln!("PROBE: pinned_dns={:?}", __tb.elapsed());
+            drop(__c2);
+        }
+        {
+            let __tc = std::time::Instant::now();
+            let __d = reqwest::Client::builder().use_rustls_tls()
+                .timeout(std::time::Duration::from_secs(30))
+                .build().unwrap();
+            eprintln!("PROBE: pinned_timeout={:?}", __tc.elapsed());
+            drop(__d);
+        }
+        {
+            let __td = std::time::Instant::now();
+            let __e = reqwest::Client::builder().use_rustls_tls()
+                .http1_allow_obsolete_multiline_headers_in_responses(true)
+                .build().unwrap();
+            eprintln!("PROBE: pinned_http1opt={:?}", __td.elapsed());
+            drop(__e);
+        }
+
         }
         {
             let __t = std::time::Instant::now();
