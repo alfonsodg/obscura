@@ -1926,7 +1926,11 @@ impl ObscuraHttpClient {
             let default_form_type = method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
             #[cfg(feature = "legacy-tls")]
             let retry_headers = headers.clone();
-            let mut req_builder = self.get_client().await?.request(method.clone(), current_url.as_str())
+            let __gc = std::time::Instant::now();
+            let __client = self.get_client().await?;
+            eprintln!("PROBE: get_client={:?}", __gc.elapsed());
+            let __sd = std::time::Instant::now();
+            let mut req_builder = __client.request(method.clone(), current_url.as_str())
                 .headers(headers);
 
             if let Some(ref b) = body {
@@ -1940,7 +1944,13 @@ impl ObscuraHttpClient {
             }
 
             let in_flight = InFlightGuard::new(&self.in_flight);
+            eprintln!("PROBE: build_req={:?}", __sd.elapsed());
+            let __sv = std::time::Instant::now();
             let resp = match req_builder.send().await {
+                Ok(__r) => { eprintln!("PROBE: send={:?}", __sv.elapsed()); Ok(__r) }
+                Err(__e) => { eprintln!("PROBE: send_err={:?}", __sv.elapsed()); Err(__e) }
+            };
+            let resp = match resp {
                 Ok(resp) => resp,
                 Err(error) => {
                     #[cfg(feature = "legacy-tls")]
