@@ -21052,6 +21052,7 @@ mod tests {
         let base = format!("http://{address}");
         let __t3 = std::time::Instant::now();
         let mut rt = ObscuraJsRuntime::new();
+        eprintln!("PROBE: ENV SCF={:?} SCD={:?} OBSCURA={:?}", std::env::var_os("SSL_CERT_FILE"), std::env::var_os("SSL_CERT_DIR"), std::env::var_os("OBSCURA_ALLOW_PRIVATE_NETWORK"));
         eprintln!("PROBE: rt_new={:?}", __t3.elapsed());
         {
             let __t9 = std::time::Instant::now();
