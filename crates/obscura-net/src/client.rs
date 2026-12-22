@@ -38,8 +38,11 @@ fn configured_root_certificates() -> &'static [reqwest::Certificate] {
     static ROOTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
 
     ROOTS.get_or_init(|| {
+        let __rt = std::time::Instant::now();
+        let __paths = configured_root_paths();
+        eprintln!("PROBE: roots paths={}", __paths.len());
         let mut certificates = Vec::new();
-        for path in configured_root_paths() {
+        for path in __paths {
             let bytes = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(error) => {
@@ -57,6 +60,7 @@ fn configured_root_certificates() -> &'static [reqwest::Certificate] {
                 },
             }
         }
+        eprintln!("PROBE: roots parsed={} took={:?}", certificates.len(), __rt.elapsed());
         certificates
     })
 }
