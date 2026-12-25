@@ -54,9 +54,42 @@ pub(crate) struct ExecutionContextRecord {
 
 pub(crate) type InterruptRoutes = Arc<std::sync::Mutex<HashMap<String, String>>>;
 
+/// One entry of a `Target.setAutoAttach` filter. `type: None` matches any target type.
+#[derive(Clone, Debug)]
+pub(crate) struct AutoAttachEntry {
+    pub target_type: Option<String>,
+    pub exclude: bool,
+}
+
+/// A browser-level `Target.setAutoAttach` subscription. `attached_pages` maps a
+/// page id to the session this subscription opened for it, so a page is never
+/// attached twice by the same subscriber.
+#[derive(Clone, Debug)]
+pub(crate) struct AutoAttachSubscription {
+    pub filter: Option<Vec<AutoAttachEntry>>,
+    pub attached_pages: HashMap<String, String>,
+}
+
+impl AutoAttachSubscription {
+    /// Chrome's TargetFilter: the first entry matching the type decides; no
+    /// filter matches everything, an unmatched type is not attached.
+    pub(crate) fn matches(&self, target_type: &str) -> bool {
+        let Some(entries) = &self.filter else {
+            return true;
+        };
+        for entry in entries {
+            if entry.target_type.as_deref().is_none_or(|t| t == target_type) {
+                return !entry.exclude;
+            }
+        }
+        false
+    }
+}
+
 pub struct CdpContext {
     pub pages: Vec<Page>,
     pub sessions: HashMap<String, String>, // session_id -> page_id
+    pub(crate) auto_attach: HashMap<Option<String>, AutoAttachSubscription>,
     pub(crate) interrupt_routes: InterruptRoutes,
     /// Current document loader per page. Navigation events and later
     /// script-initiated Network events must share this id; inventing a loader
@@ -190,6 +223,7 @@ impl CdpContext {
         CdpContext {
             pages: Vec::new(),
             sessions: HashMap::new(),
+            auto_attach: HashMap::new(),
             interrupt_routes: Default::default(),
             current_loader_ids: HashMap::new(),
             nav_events_emitted: std::collections::HashSet::new(),
@@ -344,6 +378,10 @@ impl CdpContext {
     pub(crate) fn detach_session(&mut self, session_id: &str) -> Option<String> {
         self.interrupt_routes.lock().unwrap().remove(session_id);
         let page_id = self.sessions.remove(session_id);
+        self.auto_attach.remove(&Some(session_id.to_string()));
+        for sub in self.auto_attach.values_mut() {
+            sub.attached_pages.retain(|_, sid| sid != session_id);
+        }
         self.fetch_intercept.remove_session(&Some(session_id.to_string()));
         if let Some(page_id) = &page_id {
             if let Some(page) = self.pages.iter_mut().find(|page| &page.id == page_id) {
@@ -421,6 +459,9 @@ impl CdpContext {
             }
         }
         self.page_isolated_worlds.remove(id);
+        for sub in self.auto_attach.values_mut() {
+            sub.attached_pages.remove(id);
+        }
         self.sessions.retain(|_, v| v != id);
         self.interrupt_routes.lock().unwrap().retain(|_, page| page != id);
     }

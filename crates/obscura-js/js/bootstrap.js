@@ -18,7 +18,7 @@ const __obscuraCore = globalThis.Deno.core;
 (function _preHideInternals() {
   var _names = [
     // runtime-set by Rust (runtime.rs / page.rs)
-    '__obscura_errors', '__obscura_init', '__obscura_hide_list',
+    '__obscura_errors', '__obscura_init', '__obscura_hide_list', '__obscura_set_timezone',
     '__obscura_objects', '__obscura_oid', '__obscura_ua',
     '__obscura_platform', '__obscura_ua_platform', '__obscura_ua_platform_version',
     '__obscura_stealth', '__obscura_markTrusted', '__obscura_dispatchDomEvent', '__obscura_fireBeforeUnload', '__obscura_core_handoff',
@@ -19094,10 +19094,165 @@ _markNative(SpeechSynthesisUtterance);
 _markNative(MediaStream); _markNative(MediaStreamTrack);
 _markNative(RTCPeerConnection); _markNative(RTCSessionDescription); _markNative(RTCIceCandidate);
 
-// Timezone is driven by the process TZ (set by the CLI, default Europe/Berlin),
-// so native Intl.DateTimeFormat and Date report the same zone. No JS override:
-// forcing a fixed zone here only on Intl left Date on UTC, which is the exact
-// cross-surface mismatch a fingerprinting script looks for.
+// Timezone. The process zone comes from TZ (set by the CLI, default
+// Europe/Berlin) and native Date and Intl follow it. ICU's default zone is
+// process-wide while every page owns its own isolate, so a per-target
+// Emulation.setTimezoneOverride cannot use it. __obscura_set_timezone swaps in
+// zone-aware Date and Intl.DateTimeFormat for that realm only. Nothing is
+// patched until an override is set, so the default path costs nothing.
+globalThis.__obscura_set_timezone = (function () {
+  const NDate = Date, NDTF = Intl.DateTimeFormat, dp = NDate.prototype;
+  const saved = Object.create(null);
+  const nGetTime = dp.getTime, nSetTime = dp.setTime;
+  const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const FIELDS = ['FullYear', 'Month', 'Date', 'Hours', 'Minutes', 'Seconds', 'Milliseconds'];
+  let zone = null, offFmt = null, nameFmt = null, active = false;
+  const nonNative = (name, fn) => { try { Object.defineProperty(fn, 'name', { value: name }); } catch (e) {} return _markNative(fn); };
+  const define = (obj, name, fn) => {
+    if (obj === dp && !(name in saved)) saved[name] = Object.getOwnPropertyDescriptor(dp, name);
+    Object.defineProperty(obj, name, { value: nonNative(name, fn), writable: true, enumerable: false, configurable: true });
+  };
+  const pad = (n, w) => String(n).padStart(w, '0');
+  // Minutes east of UTC at the UTC instant ms.
+  function utcOffset(ms) {
+    if (ms !== ms || Math.abs(ms) > 8.64e15) return NaN;
+    const parts = offFmt.formatToParts(new NDate(ms));
+    const v = {};
+    for (const p of parts) v[p.type] = p.value;
+    const t = new NDate(0);
+    t.setUTCFullYear(+v.year, v.month - 1, +v.day);
+    t.setUTCHours(+v.hour % 24, +v.minute, +v.second, 0);
+    return (nGetTime.call(t) - (ms - ((ms % 1000) + 1000) % 1000)) / 60000;
+  }
+  function localToUtc(local) {
+    if (local !== local) return NaN;
+    let u = local - utcOffset(local) * 60000;
+    u = local - utcOffset(u) * 60000;
+    return u;
+  }
+  // A Date whose UTC fields hold this Date's wall clock in the override zone.
+  function shifted(d) {
+    const ms = nGetTime.call(d);
+    const off = utcOffset(ms);
+    return off !== off ? new NDate(NaN) : new NDate(ms + off * 60000);
+  }
+  const zoneName = (d) => {
+    for (const p of nameFmt.formatToParts(d)) if (p.type === 'timeZoneName') return p.value;
+    return zone;
+  };
+  function gmt(d) {
+    const off = utcOffset(nGetTime.call(d));
+    const a = Math.abs(off);
+    return 'GMT' + (off < 0 ? '-' : '+') + pad(Math.floor(a / 60), 2) + pad(a % 60, 2) + ' (' + zoneName(d) + ')';
+  }
+  function dateText(s) {
+    const y = s.getUTCFullYear();
+    return DAYS[s.getUTCDay()] + ' ' + MONTHS[s.getUTCMonth()] + ' ' + pad(s.getUTCDate(), 2) + ' ' + (y < 0 ? '-' + pad(-y, 6) : pad(y, 4));
+  }
+  const timeText = (s) => pad(s.getUTCHours(), 2) + ':' + pad(s.getUTCMinutes(), 2) + ':' + pad(s.getUTCSeconds(), 2);
+  const ISO_DATE_ONLY = /^\s*[+-]?\d{4,6}(-\d\d(-\d\d)?)?\s*$/;
+  const ISO_DATE_TIME = /^\s*\d{4}-\d\d-\d\d[T ]\d\d:\d\d/;
+  const HAS_ZONE = /(Z|[+-]\d\d:?\d\d|\b(GMT|UTC|UT|[ECMP][SD]T)\b)\s*(\(.*\))?\s*$/i;
+  function parse(str) {
+    str = String(str);
+    const plain = NDate.parse(str);
+    if (plain !== plain || ISO_DATE_ONLY.test(str) || HAS_ZONE.test(str)) return plain;
+    const wall = NDate.parse(ISO_DATE_TIME.test(str) ? str.trim().replace(' ', 'T') + 'Z' : str + ' GMT');
+    return wall !== wall ? plain : localToUtc(wall);
+  }
+  function withZone(options) {
+    if (options === undefined || options === null) return { timeZone: zone };
+    if (typeof options !== 'object' && typeof options !== 'function') return options;
+    return options.timeZone === undefined ? Object.assign({}, options, { timeZone: zone }) : options;
+  }
+  function install() {
+    const getters = { getFullYear: 'FullYear', getMonth: 'Month', getDate: 'Date', getDay: 'Day', getHours: 'Hours', getMinutes: 'Minutes', getSeconds: 'Seconds' };
+    for (const g in getters) {
+      const utcName = 'getUTC' + getters[g];
+      define(dp, g, function () { return shifted(this)[utcName](); });
+    }
+    define(dp, 'getMilliseconds', function () { const ms = nGetTime.call(this); return ms !== ms ? NaN : ((ms % 1000) + 1000) % 1000; });
+    define(dp, 'getYear', function () { return shifted(this).getUTCFullYear() - 1900; });
+    define(dp, 'getTimezoneOffset', function () { const o = utcOffset(nGetTime.call(this)); return o !== o ? NaN : -o || 0; });
+    FIELDS.forEach((f, i) => {
+      const utcSet = 'setUTC' + f;
+      define(dp, 'set' + f, function (...args) {
+        let ms = nGetTime.call(this);
+        // Per spec only setFullYear recovers from an invalid date (as local +0).
+        const s = ms !== ms && i === 0 ? new NDate(0) : shifted(this);
+        s[utcSet](...args);
+        return nSetTime.call(this, localToUtc(nGetTime.call(s)));
+      });
+    });
+    define(dp, 'toString', function () {
+      const ms = nGetTime.call(this);
+      if (ms !== ms) return 'Invalid Date';
+      const s = shifted(this);
+      return dateText(s) + ' ' + timeText(s) + ' ' + gmt(this);
+    });
+    define(dp, 'toDateString', function () { return nGetTime.call(this) !== nGetTime.call(this) ? 'Invalid Date' : dateText(shifted(this)); });
+    define(dp, 'toTimeString', function () { return nGetTime.call(this) !== nGetTime.call(this) ? 'Invalid Date' : timeText(shifted(this)) + ' ' + gmt(this); });
+    for (const name of ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) {
+      const native = (saved[name] || (saved[name] = Object.getOwnPropertyDescriptor(dp, name))).value;
+      define(dp, name, function (locales, options) { return native.call(this, locales, withZone(options)); });
+    }
+    function Date(...a) {
+      if (!new.target) return dp.toString.call(new NDate());
+      if (a.length >= 2) {
+        const local = NDate.UTC(...a);
+        return Reflect.construct(NDate, [localToUtc(local)], new.target);
+      }
+      if (a.length === 1 && typeof a[0] === 'string') return Reflect.construct(NDate, [parse(a[0])], new.target);
+      return Reflect.construct(NDate, a, new.target);
+    }
+    Object.defineProperty(Date, 'prototype', { value: dp, writable: false, enumerable: false, configurable: false });
+    Object.defineProperty(Date, 'length', { value: 7, configurable: true });
+    Date.now = NDate.now;
+    Date.UTC = NDate.UTC;
+    Date.parse = nonNative('parse', function (s) { return parse(s); });
+    for (const k of ['now', 'UTC']) _markNative(Date[k]);
+    Object.defineProperty(dp, 'constructor', { value: _markNative(Date), writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(globalThis, 'Date', { value: Date, writable: true, enumerable: false, configurable: true });
+    function DateTimeFormat(locales, options) {
+      return Reflect.construct(NDTF, [locales, withZone(options)], new.target || DateTimeFormat);
+    }
+    Object.defineProperty(DateTimeFormat, 'prototype', { value: NDTF.prototype, writable: false, enumerable: false, configurable: false });
+    DateTimeFormat.supportedLocalesOf = NDTF.supportedLocalesOf;
+    Object.defineProperty(NDTF.prototype, 'constructor', { value: _markNative(DateTimeFormat), writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(Intl, 'DateTimeFormat', { value: DateTimeFormat, writable: true, enumerable: false, configurable: true });
+    active = true;
+  }
+  function restore() {
+    for (const name in saved) Object.defineProperty(dp, name, saved[name]);
+    Object.defineProperty(dp, 'constructor', { value: NDate, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(globalThis, 'Date', { value: NDate, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(NDTF.prototype, 'constructor', { value: NDTF, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(Intl, 'DateTimeFormat', { value: NDTF, writable: true, enumerable: false, configurable: true });
+    active = false;
+  }
+  // Returns null on success, or an error message. An empty id clears the override.
+  return function setTimezone(id) {
+    if (id === null || id === undefined || id === '') {
+      if (active) restore();
+      return null;
+    }
+    let canonical;
+    try {
+      canonical = new NDTF('en-US', { timeZone: String(id) }).resolvedOptions().timeZone;
+    } catch (e) {
+      return 'Invalid timezone id: ' + id;
+    }
+    zone = canonical;
+    const base = { timeZone: zone };
+    offFmt = new NDTF('en-US', Object.assign({ hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }, base));
+    nameFmt = new NDTF('en-US', Object.assign({ timeZoneName: 'long' }, base));
+    if (!active) {
+      install();
+    }
+    return null;
+  };
+})();
 
 if (typeof PointerEvent === 'undefined') {
   globalThis.PointerEvent = class PointerEvent extends MouseEvent {

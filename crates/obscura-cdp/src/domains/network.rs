@@ -99,8 +99,32 @@ pub async fn handle(
             cookie_jar_for(ctx, session_id).clear();
             Ok(json!({}))
         }
+        // Accepted no-ops. Obscura keeps no HTTP cache that a client could turn
+        // off, and Fetch.enable is the interception API; see docs/Adding-a-CDP-method-or-Web-API.md.
         "setCacheDisabled" => Ok(json!({})),
         "setRequestInterception" => Ok(json!({})),
+        // No request goes through a service worker, so there is none to bypass.
+        // Playwright sends this before it writes per-origin storage state.
+        "setBypassServiceWorker" => Ok(json!({})),
+        "getRequestPostData" => {
+            let request_id = params
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .ok_or("Network.getRequestPostData requires requestId")?;
+            let body = if let Some(page) = ctx.get_session_page(session_id) {
+                page.get_request_post_data(request_id)
+            } else {
+                ctx.pages.iter().find_map(|page| page.get_request_post_data(request_id))
+            };
+            let body = body.ok_or("No post data available for the request")?;
+            Ok(match String::from_utf8(body) {
+                Ok(text) => json!({ "postData": text, "base64Encoded": false }),
+                Err(error) => json!({
+                    "postData": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, error.as_bytes()),
+                    "base64Encoded": true,
+                }),
+            })
+        }
         "setBlockedURLs" => {
             let patterns = params
                 .get("urls")

@@ -937,7 +937,7 @@ pub fn emit_navigation_events(
         if !net_event.intercepted {
         ctx.pending_events.push(CdpEvent {
             method: "Network.requestWillBeSent".into(),
-            params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": {"url": net_event.url, "method": net_event.method, "headers": net_event.headers}, "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
+            params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": request_json(ctx, page_id, rid, net_event), "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
             session_id: es.clone(),
         });
         }
@@ -978,7 +978,7 @@ pub fn emit_navigation_events(
         if Some(i) != nav_idx && !net_event.intercepted {
             ctx.pending_events.push(CdpEvent {
                 method: "Network.requestWillBeSent".into(),
-                params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": {"url": net_event.url, "method": net_event.method, "headers": net_event.headers}, "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
+                params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": request_json(ctx, page_id, rid, net_event), "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
                 session_id: es.clone(),
             });
         }
@@ -1203,17 +1203,14 @@ pub(crate) fn emit_runtime_network_events(
     for network_event in network_events {
         let request_id = &network_event.request_id;
         if !network_event.intercepted {
+            let request = request_json(ctx, page_id, request_id, network_event);
             ctx.pending_events.push(CdpEvent {
                 method: "Network.requestWillBeSent".into(),
                 params: json!({
                     "requestId": request_id,
                     "loaderId": loader_id,
                     "documentURL": page_url,
-                    "request": {
-                        "url": network_event.url,
-                        "method": network_event.method,
-                        "headers": network_event.headers,
-                    },
+                    "request": request,
                     "timestamp": network_event.timestamp,
                     "wallTime": network_event.timestamp,
                     "initiator": {"type": "script"},
@@ -1284,6 +1281,19 @@ pub(crate) fn emit_navigation_failure(
             "errorText": error_text, "canceled": error_text == "net::ERR_ABORTED"}),
     });
     fan_out_network_events(ctx, page_id, session_id, start);
+}
+
+/// The `request` object of Network.requestWillBeSent. A body that the page sent
+/// from script adds `hasPostData` and, when it is UTF-8, `postData`.
+fn request_json(ctx: &CdpContext, page_id: &str, request_id: &str, event: &obscura_browser::NetworkEvent) -> Value {
+    let mut request = json!({"url": event.url, "method": event.method, "headers": event.headers});
+    if let Some(body) = ctx.get_page(page_id).and_then(|page| page.get_request_post_data(request_id)) {
+        request["hasPostData"] = json!(true);
+        if let Ok(text) = String::from_utf8(body) {
+            request["postData"] = json!(text);
+        }
+    }
+    request
 }
 
 pub(crate) fn emit_uncommitted_navigation_failure(

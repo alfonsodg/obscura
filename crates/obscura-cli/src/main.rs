@@ -667,6 +667,7 @@ async fn run_cli() -> anyhow::Result<()> {
     // zone, a cross-surface mismatch fingerprinting scripts flag. Default to
     // Europe/Berlin; set OBSCURA_TIMEZONE to match the exit IP's region. An existing
     // TZ from the host is respected.
+    // Emulation.setTimezoneOverride replaces it per page in JS (bootstrap.js).
     // SAFETY: runs before any V8 isolate or worker thread starts, so the env is
     // effectively single threaded here.
     if let Some(tz) = std::env::var("OBSCURA_TIMEZONE")

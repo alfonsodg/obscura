@@ -2787,8 +2787,7 @@ fn fast_path_response(
         "Performance.enable" | "Log.enable" | "Security.enable" |
         "CSS.enable" | "Accessibility.enable" | "ServiceWorker.enable" |
         "Inspector.enable" | "Debugger.enable" | "Profiler.enable" |
-        "HeapProfiler.enable" | "Overlay.enable" | "Storage.enable" |
-        "Target.setAutoAttach" => {
+        "HeapProfiler.enable" | "Overlay.enable" | "Storage.enable" => {
             Some(json!({}))
         }
         "Browser.getVersion" => {

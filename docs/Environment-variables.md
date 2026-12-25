@@ -213,6 +213,8 @@ OBSCURA_BLOCK_TRACKERS=0 obscura --stealth fetch https://example.com
 
 Pins the process timezone before V8/ICU reads it, so `Date` (`getTimezoneOffset`, `toString`) and `Intl.DateTimeFormat` report one consistent zone. Default `Europe/Berlin`. Set it to match the exit IP's region.
 
+A CDP client can override the zone for one page with `Emulation.setTimezoneOverride` (Playwright `timezoneId`, Puppeteer `emulateTimezone`). Other pages keep this process zone.
+
 ```bash
 OBSCURA_TIMEZONE=America/New_York obscura serve
 ```

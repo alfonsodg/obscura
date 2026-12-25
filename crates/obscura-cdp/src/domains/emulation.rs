@@ -204,6 +204,17 @@ pub async fn handle(
             page.set_locale_override((!locale.is_empty()).then(|| locale.to_string()));
             Ok(json!({}))
         }
+        "setTimezoneOverride" => {
+            let zone = params
+                .get("timezoneId")
+                .and_then(Value::as_str)
+                .ok_or("Emulation.setTimezoneOverride requires timezoneId")?;
+            let page = ctx
+                .get_session_page_mut(session_id)
+                .ok_or("No page for session")?;
+            page.set_timezone_override((!zone.is_empty()).then(|| zone.to_string()))?;
+            Ok(json!({}))
+        }
         "setTouchEmulationEnabled" => {
             let enabled = params["enabled"].as_bool().ok_or("Expected boolean enabled")?;
             let points = match params.get("maxTouchPoints") {

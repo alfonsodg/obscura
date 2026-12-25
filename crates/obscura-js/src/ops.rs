@@ -596,6 +596,9 @@ pub struct ObscuraState {
     pub runtime_exception_counter: u64,
     pub network_response_bodies: HashMap<String, CachedNetworkResponseBody>,
     pub network_response_body_order: VecDeque<String>,
+    /// Request bodies of script-initiated requests, for Network.getRequestPostData.
+    pub request_post_data: HashMap<String, Vec<u8>>,
+    pub request_post_data_order: VecDeque<String>,
     // Absolute URLs requested via JS fetch() / XHR (op_fetch_url), in request
     // order. Surfaced by `--dump assets` so resources pulled in by script, not
     // just static DOM attributes, are listed (issue #301).
@@ -928,6 +931,8 @@ impl ObscuraState {
             runtime_exception_counter: 0,
             network_response_bodies: HashMap::new(),
             network_response_body_order: VecDeque::new(),
+            request_post_data: HashMap::new(),
+            request_post_data_order: VecDeque::new(),
             fetched_urls: Vec::new(),
             js_network_events: Vec::new(),
             pending_frames: Vec::new(),
@@ -1145,6 +1150,23 @@ fn response_body_byte_limit() -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2 * 1024 * 1024)
+}
+
+/// Retain a request body under its request id, bounded like response bodies.
+/// An empty body is dropped, and so is one over the byte limit.
+pub(crate) fn record_request_post_data(gs: &mut ObscuraState, request_id: &str, body: &[u8]) {
+    let max_entries = response_body_entry_limit();
+    if body.is_empty() || max_entries == 0 || body.len() > response_body_byte_limit() {
+        return;
+    }
+    if gs.request_post_data.insert(request_id.to_string(), body.to_vec()).is_none() {
+        gs.request_post_data_order.push_back(request_id.to_string());
+    }
+    while gs.request_post_data_order.len() > max_entries {
+        if let Some(oldest) = gs.request_post_data_order.pop_front() {
+            gs.request_post_data.remove(&oldest);
+        }
+    }
 }
 
 fn record_js_network_completion(
@@ -5214,6 +5236,9 @@ async fn fetch_url_inner(
         // The CDP resolver map spans pages and navigations on a connection.
         static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let request_id = format!("fetch-{}", NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        if !matches!(method.as_str(), "GET" | "HEAD") {
+            record_request_post_data(&mut gs, &request_id, &body);
+        }
         let raw_intercept_tx = gs.intercept_tx.clone();
         let intercept_enabled = gs.intercept_enabled;
         let intercept_url_patterns = gs.intercept_url_patterns.clone();
@@ -5400,7 +5425,14 @@ async fn fetch_url_inner(
         url
     };
     let method = override_method.unwrap_or(method);
-    let body = override_body.unwrap_or(body);
+    let body = match override_body {
+        Some(changed) => {
+            let shared = state.borrow().borrow::<SharedState>().clone();
+            record_request_post_data(&mut shared.borrow_mut(), &request_id, &changed);
+            changed
+        }
+        None => body,
+    };
 
     let client = match &http_client {
         Some(client) => client
