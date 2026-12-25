@@ -67,17 +67,15 @@ async fn a_dynamic_import_is_fetched_with_browser_script_headers() {
     runtime.set_http_client(Arc::new(client));
     runtime.run_page_init();
 
-    let value = runtime
-        .evaluate_for_cdp(
-            &format!(r#"(async () => (await import("{origin}/mod.js")).default)()"#),
-            true,
-            true,
+    runtime
+        .load_inline_module(
+            &format!(r#"globalThis.__imported = (await import("{origin}/mod.js")).default;"#),
+            &document_url,
+            5_000,
         )
         .await
-        .expect("import evaluation")
-        .value
-        .expect("import value");
-    assert_eq!(value, serde_json::json!(7));
+        .expect("module evaluation");
+    assert_eq!(runtime.evaluate("__imported").unwrap(), serde_json::json!(7));
 
     let logged = requests.lock().unwrap().clone();
     assert_eq!(logged.len(), 1, "expected one request: {logged:?}");
