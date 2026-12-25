@@ -2992,6 +2992,10 @@ mod tests {
             };
             server.abort();
             let _ = server.await;
+            // The deadline expired with a usable replacement document
+            // committed, so the navigation returns it; the ref table still
+            // names elements of the document that went away and must retire
+            // either way.
             assert!(result.is_ok(), "{route}");
             assert_eq!(state.page_mut().evaluate("[!!document.querySelector('script[src=\"/hang\"]'),!!document.getElementById('go')]"), json!([true, false]), "replacement committed before timeout: {route}");
             assert_eq!(state.page_mut().with_dom(|dom| dom.query_selector("#target").unwrap()), Some(Some(old_node)), "replacement reuses the numeric id: {route}");
