@@ -127,6 +127,7 @@ pub use paint::{
     screenshot_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces,
     screenshot_prepared_region_with_scroll_and_backgrounds,
     screenshot_prepared_region_with_scroll_and_backgrounds_and_canvas_surfaces,
+    screenshot_prepared_region_with_text_runs,
     screenshot_prepared_with_scroll,
     screenshot_prepared_with_scroll_and_surface_color,
     screenshot_prepared_with_scroll_and_surface_color_and_canvas_surfaces,
