@@ -72,17 +72,38 @@ async fn browser_level_auto_attach_attaches_new_and_existing_pages() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn filter_excluding_pages_prevents_attach() {
+async fn filter_excluding_pages_and_tabs_prevents_attach() {
     let mut ctx = CdpContext::new();
     ok(
         &mut ctx,
         "Target.setAutoAttach",
-        json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true, "filter": [{"type": "page", "exclude": true}, {}]}),
+        json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true,
+               "filter": [{"type": "page", "exclude": true}, {"type": "tab", "exclude": true}, {}]}),
         None,
     )
     .await;
     ok(&mut ctx, "Target.createTarget", json!({"url": "about:blank"}), None).await;
     assert!(attached_events(&ctx).is_empty());
+}
+
+// Puppeteer subscribes at browser level with pages excluded and tabs
+// included, then expects each tab to bring its page. Obscura has no tab
+// targets, so the page stands in for its tab and must still attach; without
+// it `browser.newPage()` waits forever.
+#[tokio::test(flavor = "current_thread")]
+async fn puppeteer_tab_filter_attaches_the_page() {
+    let mut ctx = CdpContext::new();
+    ok(
+        &mut ctx,
+        "Target.setAutoAttach",
+        json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true, "filter": [{"type": "page", "exclude": true}, {}]}),
+        None,
+    )
+    .await;
+    let created = ok(&mut ctx, "Target.createTarget", json!({"url": "about:blank"}), None).await;
+    let events = attached_events(&ctx);
+    assert_eq!(events.len(), 1, "the page attaches in place of its tab");
+    assert_eq!(events[0]["targetInfo"]["targetId"], created["targetId"]);
 }
 
 #[tokio::test(flavor = "current_thread")]
