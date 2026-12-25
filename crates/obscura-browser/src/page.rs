@@ -1721,6 +1721,14 @@ impl Page {
                 None
             } else if let Ok(parsed) = Url::parse(&url) {
                 match self.do_fetch(&parsed).await {
+                    Ok(response) if !script_response_is_executable(response.status) => {
+                        tracing::warn!(
+                            "Refusing to execute frame script {} after HTTP {}",
+                            url,
+                            response.status
+                        );
+                        None
+                    }
                     Ok(response) => Some(String::from_utf8_lossy(&response.body).into_owned()),
                     Err(error) => {
                         tracing::warn!("frame script {} failed: {}", url, error);
