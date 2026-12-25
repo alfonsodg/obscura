@@ -946,7 +946,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn deleting_every_database_removes_the_origin_file() {
+    async fn indexed_db_deleting_every_database_removes_the_origin_file() {
         let dir = temp_storage_dir("idb-delete");
         let context = BrowserContext::with_storage("idb-del".into(), Some(dir.clone()));
         run_idb(&context, WRITE_ITEM).await;
@@ -973,7 +973,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn connection_copy_starts_from_the_profile_and_merges_back() {
+    async fn indexed_db_connection_copy_starts_from_the_profile_and_merges_back() {
         let dir = temp_storage_dir("idb-connection");
         let profile = BrowserContext::with_storage("idb-profile".into(), Some(dir.clone()));
         run_idb(&profile, WRITE_ITEM).await;
