@@ -296,7 +296,8 @@ full allow/deny rules (DNS-resolution-time checks included).
 Official release archives and the Docker image include the rendering engine.
 It provides CSS layout and paint, viewport and full-page screenshots,
 scroll-aware fixed and sticky geometry, activity-driven CDP screencasting, and
-raster PDF export without starting Chromium.
+raster PDF export with an invisible, selectable text layer, without starting
+Chromium.
 
 ```javascript
 await page.setViewport({ width: 1440, height: 1000 });
