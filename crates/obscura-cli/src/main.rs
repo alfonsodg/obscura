@@ -826,6 +826,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     policy,
                     Duration::from_secs(worker_drain_timeout),
                     stealth_platform,
+                    storage_dir,
                 )
                 .await?;
             } else {
@@ -1043,13 +1044,36 @@ fn free_port() -> std::io::Result<u16> {
     Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 
-type WorkerCommand = Arc<dyn Fn(u16) -> TokioCommand + Send + Sync>;
+/// Builds a worker command from its port and its profile lane (see
+/// `worker_lane`). The lane only matters when a storage directory is set.
+type WorkerCommand = Arc<dyn Fn(u16, usize) -> TokioCommand + Send + Sync>;
+
+/// Profile lane of a worker. Every slot owns two lanes, `slot` and
+/// `slot + workers`, and a recycled worker switches to the other one, so the
+/// replacement never shares a directory with the worker it is replacing while
+/// that one drains. A restarted balancer reuses lanes `0..workers`.
+fn worker_lane(slot: usize, workers: usize, generation: u64) -> usize {
+    slot + workers * (generation % 2) as usize
+}
+
+fn apply_worker_storage_dir(cmd: &mut TokioCommand, base: Option<&std::path::Path>, lane: usize) {
+    if let Some(base) = base {
+        cmd.arg("--storage-dir").arg(worker_storage_dir(base, lane));
+    }
+}
+
+/// Per-worker profile under the shared `--storage-dir`. Workers are separate
+/// processes with no cross-process locking, so none may share a directory.
+fn worker_storage_dir(base: &std::path::Path, lane: usize) -> std::path::PathBuf {
+    base.join("workers").join(lane.to_string())
+}
 
 /// Replace a dead worker, retrying until one starts. Always picks a fresh port.
 /// Returns `None` once the balancer is shutting down.
 async fn respawn_worker(
     slot: &pool::Slot,
     make_cmd: &WorkerCommand,
+    lane: usize,
     max_connections: Option<usize>,
     stop: &tokio::sync::watch::Receiver<()>,
 ) -> Option<tokio::process::Child> {
@@ -1067,7 +1091,7 @@ async fn respawn_worker(
                 continue;
             }
         };
-        match make_cmd(port).spawn() {
+        match make_cmd(port, lane).spawn() {
             Ok(mut replacement) => {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 match wait_for_serve_worker(&mut replacement, port, deadline).await {
@@ -1116,6 +1140,9 @@ async fn supervise_worker(
     slot: Arc<pool::Slot>,
     mut child: tokio::process::Child,
     make_cmd: WorkerCommand,
+    index: usize,
+    workers: usize,
+    share_profile: bool,
     policy: pool::RecyclePolicy,
     drain_timeout: Duration,
     recycles: Arc<tokio::sync::Semaphore>,
@@ -1126,6 +1153,7 @@ async fn supervise_worker(
     let mut drains = tokio::task::JoinSet::new();
     let mut tick = tokio::time::interval(RECYCLE_POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut generation = 0u64;
     loop {
         while drains.try_join_next().is_some() {}
         let worker = slot.current();
@@ -1140,7 +1168,7 @@ async fn supervise_worker(
                 worker.set_ready(false);
                 tracing::warn!("worker on port {} exited: {:?}", worker.port, status);
                 let Some(replacement) =
-                    respawn_worker(&slot, &make_cmd, policy.max_connections, &stop).await
+                    respawn_worker(&slot, &make_cmd, worker_lane(index, workers, generation), policy.max_connections, &stop).await
                 else {
                     while drains.join_next().await.is_some() {}
                     return;
@@ -1160,9 +1188,13 @@ async fn supervise_worker(
         };
         // Bound concurrent replacement startups (not draining); if no permit
         // is free, retry on the next tick and keep serving meanwhile.
+        // With a profile directory, the lane being replaced is in use until it
+        // has drained, and the next replacement would reuse the other one.
+        if share_profile && !drains.is_empty() { continue; }
         let Ok(permit) = recycles.clone().try_acquire_owned() else { continue };
         let started = Instant::now();
-        let spawned = free_port().and_then(|port| make_cmd(port).spawn().map(|c| (port, c)));
+        let lane = worker_lane(index, workers, generation + 1);
+        let spawned = free_port().and_then(|port| make_cmd(port, lane).spawn().map(|c| (port, c)));
         let (port, mut next) = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -1188,6 +1220,7 @@ async fn supervise_worker(
             reason, port, started.elapsed().as_millis()
         );
         let retired = std::mem::replace(&mut child, next);
+        generation += 1;
         drop(permit);
         drains.spawn(drain_worker(retired, old, drain_timeout, stop.clone()));
     }
@@ -1205,6 +1238,7 @@ async fn run_multi_worker_serve(
     policy: pool::RecyclePolicy,
     drain_timeout: Duration,
     platform: StealthPlatform,
+    storage_dir: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
@@ -1227,7 +1261,8 @@ async fn run_multi_worker_serve(
         reservations.push((worker_port, reservation));
     }
     let host_for_workers = host.clone();
-    let make_cmd: WorkerCommand = Arc::new(move |worker_port: u16| {
+    let share_profile = storage_dir.is_some();
+    let make_cmd: WorkerCommand = Arc::new(move |worker_port: u16, lane: usize| {
         let mut cmd = TokioCommand::new(&exe);
         cmd.kill_on_drop(true);
         cmd.arg("serve").arg("--port").arg(worker_port.to_string());
@@ -1256,6 +1291,7 @@ async fn run_multi_worker_serve(
             cmd.arg("--stealth");
         }
         cmd.arg("--platform").arg(platform.name());
+        apply_worker_storage_dir(&mut cmd, storage_dir.as_deref(), lane);
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::inherit());
         cmd
@@ -1264,7 +1300,7 @@ async fn run_multi_worker_serve(
 
     for (index, (worker_port, reservation)) in reservations.into_iter().enumerate() {
         drop(reservation);
-        let child = make_cmd(worker_port).spawn()?;
+        let child = make_cmd(worker_port, index).spawn()?;
         tracing::info!("Worker {} on port {}", index + 1, worker_port);
         children.push((child, worker_port));
     }
@@ -1284,7 +1320,7 @@ async fn run_multi_worker_serve(
     let mut slots = Vec::with_capacity(workers as usize);
     let mut supervisors = tokio::task::JoinSet::new();
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(());
-    for (child, worker_port) in children {
+    for (index, (child, worker_port)) in children.into_iter().enumerate() {
         let wake = Arc::new(tokio::sync::Notify::new());
         let first = pool::Worker::new(worker_port, policy.max_connections, wake.clone());
         let slot = pool::Slot::new(first, wake);
@@ -1293,6 +1329,9 @@ async fn run_multi_worker_serve(
             slot,
             child,
             make_cmd.clone(),
+            index,
+            workers as usize,
+            share_profile,
             policy,
             drain_timeout,
             recycles.clone(),
@@ -2970,6 +3009,35 @@ mod tests {
                 );
             }
             _ => panic!("expected Serve command"),
+        }
+    }
+
+    #[test]
+    fn worker_gets_its_own_storage_dir_only_when_one_is_set() {
+        let args = |base: Option<&str>, lane| {
+            let mut cmd = tokio::process::Command::new("obscura");
+            super::apply_worker_storage_dir(&mut cmd, base.map(std::path::Path::new), lane);
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().to_string()).collect::<Vec<_>>()
+        };
+        assert!(args(None, 0).is_empty(), "no --storage-dir, nothing forwarded");
+        assert_eq!(args(Some("/data"), 0), ["--storage-dir", "/data/workers/0"]);
+        assert_eq!(args(Some("/data"), 3), ["--storage-dir", "/data/workers/3"]);
+    }
+
+    #[test]
+    fn workers_never_share_a_lane_including_across_recycling() {
+        let workers = 4;
+        let mut live = std::collections::HashSet::new();
+        for slot in 0..workers {
+            assert!(live.insert(super::worker_lane(slot, workers, 0)));
+        }
+        // Replacing every worker once moves it to the other lane of its slot,
+        // which no first-generation worker uses.
+        for slot in 0..workers {
+            let next = super::worker_lane(slot, workers, 1);
+            assert!(live.insert(next), "lane {next} collides with a live worker");
+            assert_ne!(next, super::worker_lane(slot, workers, 0));
+            assert_eq!(super::worker_lane(slot, workers, 2), super::worker_lane(slot, workers, 0));
         }
     }
 

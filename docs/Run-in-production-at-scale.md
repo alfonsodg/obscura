@@ -104,6 +104,11 @@ Worker memory can grow over days. Recycle workers with `--worker-max-connections
 obscura serve --workers 50 --worker-max-connections 500 --worker-max-rss 1500
 ```
 
+With `--storage-dir`, every worker persists to its own directory,
+`<storage-dir>/workers/<n>`, because workers are separate processes. Mount the
+whole `--storage-dir` as one volume; the profile a client sees depends on which
+worker accepted its connection. See [Persist cookies and storage](Persist-cookies-and-storage.md#server).
+
 ## V8 heap
 
 The V8 old-generation ceiling is 4 GB on 64-bit systems. The defaults request `--max-semi-space-size=4`, but the current V8's `--optimize-for-size` implication overrides the effective semi-space cap to 1 MiB. Override the old-generation ceiling with:

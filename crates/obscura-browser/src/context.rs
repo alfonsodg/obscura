@@ -112,6 +112,58 @@ fn load_web_storage(storage: &OriginStorage, dir: Option<&PathBuf>) {
     }
 }
 
+/// One origin's persisted IndexedDB, `{storage_dir}/indexedDB/<stem>.json`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredOriginIndexedDb {
+    origin: String,
+    databases: Vec<obscura_js::indexed_db::StoredDatabase>,
+}
+
+/// Create a profile directory, owner-only on unix.
+fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+/// Restore `{storage_dir}/indexedDB/*.json`. A file that cannot be read or does
+/// not validate is skipped with a warning; it never stops the others or startup.
+fn load_indexed_db(storage: &obscura_js::indexed_db::IndexedDbStorage, dir: Option<&PathBuf>) {
+    use std::io::Read;
+    let Some(dir) = dir else { return };
+    let Ok(read_dir) = std::fs::read_dir(dir.join("indexedDB")) else { return };
+    // The 64 MiB record budget can grow when encoded as JSON escapes.
+    let limit: u64 = 256 * 1024 * 1024;
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json")
+            || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let mut contents = Vec::new();
+        let read = std::fs::File::open(&path).and_then(|file| file.take(limit + 1).read_to_end(&mut contents));
+        if read.is_err() || contents.len() as u64 > limit {
+            tracing::warn!("Failed to read {}", path.display());
+            continue;
+        }
+        match serde_json::from_slice::<StoredOriginIndexedDb>(&contents) {
+            Ok(stored) => {
+                let valid_origin = stored.origin == "file://" || url::Url::parse(&stored.origin)
+                    .is_ok_and(|url| url.origin().ascii_serialization() == stored.origin);
+                if !valid_origin || !storage.load(&stored.origin, stored.databases) {
+                    tracing::warn!("Ignoring invalid or over-budget {}", path.display());
+                }
+            }
+            Err(e) => tracing::warn!("Ignoring unreadable {}: {}", path.display(), e),
+        }
+    }
+}
+
 impl BrowserContext {
     pub fn new(id: String) -> Self {
         Self::_new_inner(id, None, false, None, None, false)
@@ -206,11 +258,14 @@ impl BrowserContext {
             load_web_storage(&local_storage, Some(dir));
         }
 
+        let indexed_db = Arc::new(obscura_js::indexed_db::IndexedDbStorage::default());
+        load_indexed_db(&indexed_db, storage_dir.as_ref());
+
         BrowserContext {
             id,
             cookie_jar,
             local_storage,
-            indexed_db: Arc::new(obscura_js::indexed_db::IndexedDbStorage::default()),
+            indexed_db,
             http_client,
             user_agent: resolved_ua,
             user_agent_override,
@@ -257,7 +312,9 @@ impl BrowserContext {
     pub fn connection_copy(&self, id: String) -> Self {
         let mut copy = self.isolated_copy(id, true);
         copy.local_storage = Arc::new(self.local_storage.isolated_snapshot());
-        copy.indexed_db = Arc::new(obscura_js::indexed_db::IndexedDbStorage::default());
+        // Starts from the profile's committed databases, like localStorage; the
+        // server merges this connection's changes back when it ends.
+        copy.indexed_db = Arc::new(self.indexed_db.isolated_snapshot());
         copy.storage_dir = None;
         copy
     }
@@ -328,14 +385,7 @@ impl BrowserContext {
             return;
         }
         let root = dir.join("localStorage");
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        if let Err(e) = builder.create(&root) {
+        if let Err(e) = create_private_dir(&root) {
             tracing::warn!("Failed to create {}: {}", root.display(), e);
             return;
         }
@@ -358,9 +408,44 @@ impl BrowserContext {
         });
     }
 
-    /// Persist cookies and Web Storage if storage_dir is configured.
+    /// Flush IndexedDB to `{storage_dir}/indexedDB`, one file per origin, only
+    /// for origins whose databases changed. An origin left with no database has
+    /// its file removed. A failed write stays pending for the next flush.
+    pub fn save_indexed_db(&self) {
+        let Some(ref dir) = self.storage_dir else {
+            return;
+        };
+        if !self.indexed_db.is_dirty() {
+            return;
+        }
+        let root = dir.join("indexedDB");
+        if let Err(e) = create_private_dir(&root) {
+            tracing::warn!("Failed to create {}: {}", root.display(), e);
+            return;
+        }
+        self.indexed_db.flush_changed(|origin, databases| {
+            let path = root.join(format!("{}.json", storage_file_stem(origin)));
+            let result = if databases.is_empty() {
+                match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    result => result,
+                }
+            } else {
+                let stored = StoredOriginIndexedDb { origin: origin.to_string(), databases: databases.to_vec() };
+                serde_json::to_vec(&stored).map_err(std::io::Error::other)
+                    .and_then(|bytes| write_file_atomically(&path, &bytes))
+            };
+            match result {
+                Ok(()) => true,
+                Err(e) => { tracing::warn!("Failed to persist {}: {}", path.display(), e); false }
+            }
+        });
+    }
+
+    /// Persist cookies, Web Storage and IndexedDB if storage_dir is configured.
     pub fn save_storage(&self) {
         self.save_local_storage();
+        self.save_indexed_db();
         self.save_cookies();
     }
 
@@ -755,5 +840,158 @@ mod tests {
 
         assert_eq!(source.cookie_jar.get_all_cookies().len(), 1);
         assert_eq!(source.http_client.user_agent.read().await.as_str(), "Template-UA/1.0");
+    }
+
+    const IDB_ORIGIN: &str = "https://idb.test";
+
+    /// Drive the context's IndexedDB through a real page runtime.
+    async fn run_idb(context: &BrowserContext, script: &str) -> serde_json::Value {
+        let mut rt = obscura_js::runtime::ObscuraJsRuntime::new();
+        rt.set_indexed_db(context.indexed_db.clone());
+        rt.set_dom(obscura_dom::parse_html("<!doctype html><body></body>"));
+        rt.set_url("https://idb.test/");
+        rt.run_page_init();
+        rt.execute_script("idb-profile", &format!(r#"
+            globalThis.idbResult = null;
+            const request = r => new Promise((resolve, reject) => {{
+                r.onsuccess = () => resolve(r.result);
+                r.onerror = () => reject(r.error);
+            }});
+            const open = (name, version) => new Promise((resolve, reject) => {{
+                const r = indexedDB.open(name, version);
+                r.onupgradeneeded = () => {{ if (!r.result.objectStoreNames.contains('items')) r.result.createObjectStore('items'); }};
+                r.onsuccess = () => resolve(r.result);
+                r.onerror = () => reject(r.error);
+            }});
+            (async () => {{ {script} }})().then(
+                value => idbResult = value,
+                error => idbResult = {{error:error.name, message:error.message}}
+            );
+        "#)).unwrap();
+        rt.run_event_loop_bounded(1000).await.unwrap();
+        rt.evaluate("idbResult").unwrap()
+    }
+
+    const WRITE_ITEM: &str = r#"
+        const db = await open('app', 2);
+        const tx = db.transaction('items', 'readwrite');
+        const done = new Promise(resolve => { tx.oncomplete = resolve; });
+        tx.objectStore('items').put({token:'abc'}, 'session');
+        await done; db.close(); return 'written';
+    "#;
+    const READ_ITEM: &str = r#"
+        const db = await open('app');
+        const value = await request(db.transaction('items').objectStore('items').get('session'));
+        return {version:db.version, value};
+    "#;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn indexed_db_round_trips_through_the_storage_dir() {
+        let dir = temp_storage_dir("idb-roundtrip");
+        let first = BrowserContext::with_storage("idb-a".into(), Some(dir.clone()));
+        assert_eq!(run_idb(&first, WRITE_ITEM).await, serde_json::json!("written"));
+        first.save_indexed_db();
+
+        let files: Vec<_> = std::fs::read_dir(dir.join("indexedDB")).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1, "one file per origin");
+        let name = files[0].file_name().to_string_lossy().to_string();
+        assert_eq!(name, format!("{}.json", storage_file_stem(IDB_ORIGIN)));
+        let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(files[0].path()).unwrap()).unwrap();
+        assert_eq!(stored["origin"], IDB_ORIGIN);
+
+        let second = BrowserContext::with_storage("idb-b".into(), Some(dir.clone()));
+        assert_eq!(
+            run_idb(&second, READ_ITEM).await,
+            serde_json::json!({"version":2,"value":{"token":"abc"}})
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn indexed_db_stays_in_memory_without_a_storage_dir() {
+        let context = BrowserContext::with_storage("idb-none".into(), None);
+        assert_eq!(run_idb(&context, WRITE_ITEM).await, serde_json::json!("written"));
+        context.save_indexed_db();
+        context.save_storage();
+        assert!(context.indexed_db.is_dirty(), "nothing was written, so the change is still pending");
+        let fresh = BrowserContext::with_storage("idb-none-2".into(), None);
+        assert_eq!(run_idb(&fresh, READ_ITEM).await["version"], 1, "a new context starts empty");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn corrupt_indexed_db_files_are_ignored_and_valid_ones_still_load() {
+        let dir = temp_storage_dir("idb-corrupt");
+        let first = BrowserContext::with_storage("idb-seed".into(), Some(dir.clone()));
+        run_idb(&first, WRITE_ITEM).await;
+        first.save_indexed_db();
+        let root = dir.join("indexedDB");
+        std::fs::write(root.join("broken-0000000000000000.json"), b"{not json").unwrap();
+        std::fs::write(root.join("empty-0000000000000001.json"), b"").unwrap();
+        std::fs::write(
+            root.join("wrong-origin-0000000000000002.json"),
+            br#"{"origin":"null","databases":[{"name":"x","version":1,"schema":[],"records":{}}]}"#,
+        ).unwrap();
+        std::fs::write(
+            root.join("wrong-shape-0000000000000003.json"),
+            br#"{"origin":"https://other.test","databases":"nope"}"#,
+        ).unwrap();
+
+        let second = BrowserContext::with_storage("idb-reload".into(), Some(dir.clone()));
+        assert_eq!(
+            run_idb(&second, READ_ITEM).await,
+            serde_json::json!({"version":2,"value":{"token":"abc"}})
+        );
+        assert!(!second.indexed_db.is_dirty(), "loading must not mark the profile dirty");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn indexed_db_deleting_every_database_removes_the_origin_file() {
+        let dir = temp_storage_dir("idb-delete");
+        let context = BrowserContext::with_storage("idb-del".into(), Some(dir.clone()));
+        run_idb(&context, WRITE_ITEM).await;
+        context.save_indexed_db();
+        let file = dir.join("indexedDB").join(format!("{}.json", storage_file_stem(IDB_ORIGIN)));
+        assert!(file.is_file());
+        run_idb(&context, "await new Promise(r => { indexedDB.deleteDatabase('app').onsuccess = r; }); return 1;").await;
+        context.save_indexed_db();
+        assert!(!file.exists(), "a restart must not resurrect a deleted database");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn indexed_db_profile_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_storage_dir("idb-private").join("profile");
+        let context = BrowserContext::with_storage("idb-priv".into(), Some(dir.clone()));
+        run_idb(&context, WRITE_ITEM).await;
+        context.save_indexed_db();
+        let mode = std::fs::metadata(dir.join("indexedDB")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn indexed_db_connection_copy_starts_from_the_profile_and_merges_back() {
+        let dir = temp_storage_dir("idb-connection");
+        let profile = BrowserContext::with_storage("idb-profile".into(), Some(dir.clone()));
+        run_idb(&profile, WRITE_ITEM).await;
+        let connection = profile.connection_copy("conn".into());
+        assert!(!Arc::ptr_eq(&connection.indexed_db, &profile.indexed_db));
+        assert_eq!(run_idb(&connection, READ_ITEM).await["value"], serde_json::json!({"token":"abc"}));
+        run_idb(&connection, r#"
+            const db = await open('app');
+            const tx = db.transaction('items', 'readwrite');
+            const done = new Promise(resolve => { tx.oncomplete = resolve; });
+            tx.objectStore('items').put({token:'rotated'}, 'session');
+            await done; db.close(); return 1;
+        "#).await;
+        assert_eq!(run_idb(&profile, READ_ITEM).await["value"], serde_json::json!({"token":"abc"}));
+        assert!(profile.indexed_db.merge_changes(&connection.indexed_db));
+        profile.save_indexed_db();
+        let reloaded = BrowserContext::with_storage("idb-reloaded".into(), Some(dir.clone()));
+        assert_eq!(run_idb(&reloaded, READ_ITEM).await["value"], serde_json::json!({"token":"rotated"}));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

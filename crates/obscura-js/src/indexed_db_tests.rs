@@ -1,8 +1,15 @@
 use crate::runtime::ObscuraJsRuntime;
+use crate::indexed_db::{IndexedDbStorage, StoredDatabase};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 async fn probe(script: &str) -> Value {
+    probe_on(Arc::new(IndexedDbStorage::default()), script).await
+}
+
+async fn probe_on(storage: Arc<IndexedDbStorage>, script: &str) -> Value {
     let mut rt = ObscuraJsRuntime::new();
+    rt.set_indexed_db(storage);
     rt.set_dom(obscura_dom::parse_html("<!doctype html><body></body>"));
     rt.set_url("https://idb.test/");
     rt.run_page_init();
@@ -339,4 +346,129 @@ async fn indexeddb_empty_upgrade_completes_and_index_metadata_outlives_transacti
         return [empty.version,empty.objectStoreNames.length,index.keyPath,index.unique,index.multiEntry];
     "#).await;
     assert_eq!(out,json!([1,0,"email",true,false]));
+}
+
+fn export(storage: &IndexedDbStorage) -> Vec<(String, Vec<StoredDatabase>)> {
+    let mut out = Vec::new();
+    storage.flush_changed(|origin, databases| { out.push((origin.to_string(), databases.to_vec())); true });
+    out
+}
+
+#[tokio::test]
+async fn indexeddb_exported_by_one_store_is_readable_from_another() {
+    let first = Arc::new(IndexedDbStorage::default());
+    let out = probe_on(first.clone(), r#"
+        const db = await opened('persisted', 3, db => {
+            const s = db.createObjectStore('items', {keyPath:'id'});
+            s.createIndex('byName', 'name');
+        });
+        const tx = db.transaction('items', 'readwrite');
+        const done = finished(tx);
+        tx.objectStore('items').put({id:7, name:'seven', nested:{a:[1,2,3]}});
+        await done;
+        db.close();
+        return 'ok';
+    "#).await;
+    assert_eq!(out, json!("ok"));
+    let exported = export(&first);
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0].0, "https://idb.test");
+    // The export survives a JSON round trip, which is what the profile file is.
+    let bytes = serde_json::to_vec(&exported[0].1).unwrap();
+    let databases: Vec<StoredDatabase> = serde_json::from_slice(&bytes).unwrap();
+
+    let second = Arc::new(IndexedDbStorage::default());
+    assert!(second.load("https://idb.test", databases));
+    assert!(!second.is_dirty(), "a freshly loaded profile has nothing to write back");
+    let out = probe_on(second, r#"
+        const r = indexedDB.open('persisted');
+        const db = await new Promise((resolve, reject) => {
+            r.onupgradeneeded = () => reject(new Error('unexpected upgrade'));
+            r.onsuccess = () => resolve(r.result);
+            r.onerror = () => reject(r.error);
+        });
+        const store = db.transaction('items').objectStore('items');
+        const value = await requested(store.get(7));
+        const byName = await requested(store.index('byName').get('seven'));
+        return {version:db.version, value, byName:byName && byName.id, names:[...db.objectStoreNames]};
+    "#).await;
+    assert_eq!(out, json!({"version":3,"value":{"id":7,"name":"seven","nested":{"a":[1,2,3]}},"byName":7,"names":["items"]}));
+}
+
+#[tokio::test]
+async fn indexeddb_flush_reports_only_changed_origins_and_deleted_databases() {
+    let storage = Arc::new(IndexedDbStorage::default());
+    probe_on(storage.clone(), "await opened('a'); await opened('b'); return 1;").await;
+    let first = export(&storage);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].1.len(), 2);
+    assert!(!storage.is_dirty());
+    assert!(export(&storage).is_empty(), "nothing changed, nothing to write");
+    probe_on(storage.clone(), r#"
+        await new Promise(resolve => { const r = indexedDB.deleteDatabase('a'); r.onsuccess = resolve; });
+        return 1;
+    "#).await;
+    let second = export(&storage);
+    assert_eq!(second[0].1.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), vec!["b"]);
+    probe_on(storage.clone(), r#"
+        await new Promise(resolve => { const r = indexedDB.deleteDatabase('b'); r.onsuccess = resolve; });
+        return 1;
+    "#).await;
+    let third = export(&storage);
+    assert_eq!(third.len(), 1);
+    assert!(third[0].1.is_empty(), "an origin with no databases is reported empty so its file can go");
+}
+
+#[test]
+fn indexeddb_load_rejects_invalid_or_over_budget_profiles() {
+    let storage = IndexedDbStorage::default();
+    let db = |version: u64, schema: Value, records: Value| -> Vec<StoredDatabase> {
+        serde_json::from_value(json!([{"name":"d","version":version,"schema":schema,"records":records}])).unwrap()
+    };
+    assert!(!storage.load("https://x.test", db(0, json!([]), json!({}))), "version 0 is not a database");
+    assert!(!storage.load("https://x.test", db(1, json!([]), json!({"ghost":{"k":"v"}}))), "records need a schema store");
+    assert!(!storage.load("https://x.test", db(1, json!([{"nope":1}]), json!({}))), "schema entries need names");
+    let big = "x".repeat(20 * 1024 * 1024);
+    assert!(!storage.load("https://x.test", db(1, json!([{"name":"s"}]), json!({"s":{"k":big}}))), "value over the 16 MiB limit");
+    assert!(!storage.is_dirty());
+    assert!(storage.load("https://x.test", db(1, json!([{"name":"s"}]), json!({"s":{"k":"v"}}))));
+}
+
+#[tokio::test]
+async fn indexeddb_snapshot_is_isolated_and_merges_changed_databases_back() {
+    let profile = Arc::new(IndexedDbStorage::default());
+    probe_on(profile.clone(), r#"
+        const db = await opened('seed');
+        const tx = db.transaction('items', 'readwrite');
+        const done = finished(tx);
+        tx.objectStore('items').put('old', 'k');
+        await done; db.close(); return 1;
+    "#).await;
+    export(&profile);
+    let connection = Arc::new(profile.isolated_snapshot());
+    assert!(!connection.is_dirty());
+    probe_on(connection.clone(), r#"
+        const r = indexedDB.open('seed');
+        const db = await new Promise(resolve => { r.onsuccess = () => resolve(r.result); });
+        const tx = db.transaction('items', 'readwrite');
+        const done = finished(tx);
+        tx.objectStore('items').put('new', 'k');
+        await done; db.close();
+        await opened('fresh'); return 1;
+    "#).await;
+    let still_old = probe_on(profile.clone(), r#"
+        const r = indexedDB.open('seed');
+        const db = await new Promise(resolve => { r.onsuccess = () => resolve(r.result); });
+        return await requested(db.transaction('items').objectStore('items').get('k'));
+    "#).await;
+    assert_eq!(still_old, json!("old"), "a connection cannot change the profile before it is merged");
+    assert!(profile.merge_changes(&connection));
+    let names: Vec<_> = export(&profile)[0].1.iter().map(|d| d.name.clone()).collect();
+    assert_eq!(names.len(), 2);
+    let merged = probe_on(profile, r#"
+        const r = indexedDB.open('seed');
+        const db = await new Promise(resolve => { r.onsuccess = () => resolve(r.result); });
+        return await requested(db.transaction('items').objectStore('items').get('k'));
+    "#).await;
+    assert_eq!(merged, json!("new"));
 }

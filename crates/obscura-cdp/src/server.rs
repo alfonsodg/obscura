@@ -1035,6 +1035,7 @@ fn run_connection(
                     &initial_local_storage,
                     &persisted_context.local_storage,
                 );
+                persistence_context.indexed_db.merge_changes(&persisted_context.indexed_db);
                 persistence_context.save_storage();
             }
 

@@ -5041,6 +5041,7 @@ impl Page {
                 "navigation deadline reached with load-delaying dynamic scripts still pending; returning the usable document"
             );
             self.context.save_local_storage();
+            self.context.save_indexed_db();
             self.lifecycle = if self.load_event_dispatched {
                 LifecycleState::Loaded
             } else {
@@ -5051,6 +5052,7 @@ impl Page {
         // The document's own scripts are the common source of storage writes,
         // so the profile is flushed once they have run, not before.
         self.context.save_local_storage();
+        self.context.save_indexed_db();
 
         #[cfg(feature = "render")]
         if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
