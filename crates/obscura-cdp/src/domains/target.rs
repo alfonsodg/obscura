@@ -34,7 +34,7 @@ fn auto_attach_page(ctx: &mut CdpContext, subscriber: &Option<String>, page_id: 
     if ctx
         .auto_attach
         .get(subscriber)
-        .is_none_or(|sub| !sub.matches("page") || sub.attached_pages.contains_key(page_id))
+        .is_none_or(|sub| !sub.matches_page() || sub.attached_pages.contains_key(page_id))
     {
         return;
     }
@@ -197,7 +197,7 @@ pub async fn handle(
             let mut subscribers: Vec<Option<String>> = ctx
                 .auto_attach
                 .iter()
-                .filter(|(_, sub)| sub.matches("page"))
+                .filter(|(_, sub)| sub.matches_page())
                 .map(|(subscriber, _)| subscriber.clone())
                 .collect();
             subscribers.sort();
