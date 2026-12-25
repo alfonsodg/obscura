@@ -1201,11 +1201,8 @@ fn header_safe_user_agent(configured: &str) -> &str {
     }
 }
 
-/// Derive the sec-ch-ua and sec-ch-ua-platform client-hint header values from a
-/// User-Agent string, using Chromium's per-major-version GREASE algorithm so
-/// both HTTP paths agree with navigator.userAgentData instead of
-/// shipping a fixed Linux/Chrome-145 hint that contradicts a Windows profile.
-pub(crate) fn chrome_client_hints(ua: &str) -> (String, String) {
+/// Derive the brand, platform and mobile hints for both HTTP clients.
+pub(crate) fn chrome_client_hints(ua: &str) -> (String, String, &'static str) {
     let major: usize = ua
         .split("Chrome/")
         .nth(1)
@@ -1231,8 +1228,9 @@ pub(crate) fn chrome_client_hints(ua: &str) -> (String, String) {
         .map(|&i| format!("\"{}\";v=\"{}\"", brands[i].0, brands[i].1))
         .collect::<Vec<_>>()
         .join(", ");
-    let platform = crate::StealthPlatform::from_user_agent(ua).ua_platform();
-    (sec_ch_ua, format!("\"{platform}\""))
+    let platform = crate::StealthPlatform::from_user_agent(ua);
+    let mobile = platform.is_phone(ua);
+    (sec_ch_ua, format!("\"{}\"", platform.ua_platform()), if mobile { "?1" } else { "?0" })
 }
 
 impl ObscuraHttpClient {
@@ -1709,7 +1707,7 @@ impl ObscuraHttpClient {
             // replaced by the shared default, and the client hints are
             // derived from the value that is actually sent.
             let ua = header_safe_user_agent(&configured_ua);
-            let (sec_ch_ua, sec_ch_ua_platform) = chrome_client_hints(ua);
+            let (sec_ch_ua, sec_ch_ua_platform, mobile) = chrome_client_hints(ua);
             let mut headers = HeaderMap::new();
             // Chrome's top-level navigation header order. (reqwest appends
             // accept-encoding/host after these, so accept-encoding lands after
@@ -1719,7 +1717,7 @@ impl ObscuraHttpClient {
                 HeaderValue::from_str(&sec_ch_ua)
                     .unwrap_or_else(|_| HeaderValue::from_static("\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\"")),
             );
-            headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
+            headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static(mobile));
             headers.insert(
                 HeaderName::from_static("sec-ch-ua-platform"),
                 HeaderValue::from_str(&sec_ch_ua_platform)

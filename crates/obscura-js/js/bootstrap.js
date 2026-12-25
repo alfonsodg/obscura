@@ -954,10 +954,14 @@ const _consoleRemoteObject = (value) => {
   const remote = { type, className, description: type === "function" ? String(value) : className };
   if (Array.isArray(value)) {
     remote.subtype = "array";
-    remote.description = "Array(" + value.length + ")";
+    remote.description = (className === "HTMLCollection" ? className : "Array") + "(" + value.length + ")";
   } else if (type === "object" && typeof value._nid === "number") {
     remote.subtype = "node";
     remote.description = value.tagName ? value.tagName.toLowerCase() : (value.nodeName || "node");
+  } else if (type === "object" && value &&
+      (className === "NodeList" || className === "DOMTokenList")) {
+    remote.subtype = "array";
+    remote.description = className + "(" + value.length + ")";
   }
   remote.objectId = _consoleObjectId(value);
   return remote;
@@ -5004,7 +5008,8 @@ class Element extends Node {
         _setInputIndeterminate(this, false);
       }
     }
-    const _clickEvent = new MouseEvent("click", {bubbles: true, cancelable: true, composed: true});
+    const _clickEvent = (_trusted && arguments[1]) ||
+      new MouseEvent("click", {bubbles: true, cancelable: true, composed: true});
     if (_trusted) globalThis.__obscura_markTrusted(_clickEvent);
     const cancelled = !_domEventDispatch(this, _clickEvent);
     if (cancelled) {
@@ -5029,7 +5034,7 @@ class Element extends Node {
     if (_label && !(this.closest && this.closest(_INTERACTIVE) &&
         _label.contains(this.closest(_INTERACTIVE)))) {
       const control = _labeledControl(_label);
-      if (control && control !== this && globalThis.__obscura_activateLabel(_label, control)) {
+      if (control && control !== this && globalThis.__obscura_activateLabel(_label, control, _trusted)) {
         return;
       }
     }
@@ -5039,7 +5044,7 @@ class Element extends Node {
       if (link) {
         const href = link.getAttribute('href');
         if (href && !href.startsWith('javascript:')) {
-          location.assign(href);
+          __locationNavigate(href, false, 'anchorClick');
           return;
         }
       }
@@ -5918,9 +5923,9 @@ class Element extends Node {
         if (!__obscuraCore.ops.op_navigate_post(targetUrl, post.body, 'multipart/form-data; boundary=' + post.boundary, _realmFrameId)) {
           throw new DOMException('Multipart form submission from frames is not supported.', 'NotSupportedError');
         }
-      } else __obscuraCore.ops.op_navigate(targetUrl, 'POST', encoded, _realmFrameId);
+      } else __obscuraCore.ops.op_navigate(targetUrl, 'POST', encoded, _realmFrameId, 'formSubmissionPost');
     } else {
-      __obscuraCore.ops.op_navigate(targetUrl, 'GET', '', _realmFrameId);
+      __obscuraCore.ops.op_navigate(targetUrl, 'GET', '', _realmFrameId, 'formSubmissionGet');
     }
   }
   reset() {
@@ -7155,6 +7160,7 @@ class Document extends Node {
       'compositionevent': CompositionEvent,
       'wheelevent': WheelEvent,
       'pointerevent': PointerEvent,
+      'touchevent': globalThis.TouchEvent,
       'errorevent': ErrorEvent,
       'popstateevent': PopStateEvent,
       'animationevent': AnimationEvent,
@@ -8314,7 +8320,7 @@ function __stripFragment(url) {
   var i = url.indexOf('#');
   return i < 0 ? url : url.slice(0, i);
 }
-function __locationNavigate(url, replace) {
+function __locationNavigate(url, replace, reason = 'scriptInitiated') {
   var r = _resolveUrl(url);
   var target = r;
   try { target = new URL(r).href; } catch (e) {}
@@ -8327,7 +8333,7 @@ function __locationNavigate(url, replace) {
   // Location keeps describing the current document until the new one
   // commits (Chrome reads the old URL right after `location.href = x`), so a
   // navigation that fails never leaves location on a URL that did not load.
-  __obscuraCore.ops.op_navigate(r, 'GET', '', _realmFrameId);
+  __obscuraCore.ops.op_navigate(r, 'GET', '', _realmFrameId, reason);
 }
 // Location setters (HTML spec): change one component of a copy of the current
 // URL, then navigate to it. Only the fragment setter can stay in-document.
@@ -8364,7 +8370,7 @@ globalThis.location = {
   set port(v) { __locationSetPart('port', v); },
   toString() { return this.href; },
   assign(url) { __locationNavigate(url, false); },
-  reload() { var r = _resolveUrl(this.href); __obscuraCore.ops.op_navigate(r, 'GET', '', _realmFrameId); },
+  reload() { var r = _resolveUrl(this.href); __obscuraCore.ops.op_navigate(r, 'GET', '', _realmFrameId, 'reload'); },
   replace(url) { __locationNavigate(url, true); },
 };
 const _locationObj = globalThis.location;
@@ -8627,7 +8633,13 @@ function Plugin(name, filename, description, mimeTypes) {
   this.filename = filename;
   this.description = description;
   var mt = mimeTypes || [];
-  for (var _i = 0; _i < mt.length; _i++) this[_i] = mt[_i];
+  for (let _i = 0; _i < mt.length; _i++) {
+    Object.defineProperty(this, _i, {
+      configurable: true,
+      enumerable: true,
+      get: () => new MimeType(mt[_i].type, mt[_i].description, mt[_i].suffixes, this),
+    });
+  }
   this.length = mt.length;
 }
 Plugin.prototype.item = function(i) { return this[i] || null; };
@@ -8738,27 +8750,33 @@ function _uaBrands() {
 
 // Fingerprint surfaces (UA, plugins, webdriver, etc.) live on the prototype
 // hop below, not as own props here: own accessors are a bot tell.
+let _touchPoints = 0;
+let _touchInstalled = false;
+let _contacts = null;
 globalThis.navigator = {
   onLine: true, cookieEnabled: true,
-  maxTouchPoints: 0,
+  get maxTouchPoints() { return _touchPoints; },
   vendor: "Google Inc.", product: "Gecko", productSub: "20030107",
   doNotTrack: null,
   connection: new NetworkInformation(),
   pdfViewerEnabled: true,
   userAgentData: {
-    mobile: false,
+    get mobile() {
+      return this.platform === "Android" && /(?:^|\s)Mobile(?:\s|$)/.test(globalThis.__obscura_ua);
+    },
     get brands() { return _uaBrands(); },
     get platform() { return globalThis.__obscura_ua_platform || "Windows"; },
     getHighEntropyValues(hints) {
       var brands = _uaBrands();
+      var android = this.platform === "Android";
       return Promise.resolve({
-        architecture: "x86",
-        bitness: "64",
+        architecture: android ? "" : "x86",
+        bitness: android ? "" : "64",
         brands: brands,
         fullVersionList: brands.map(function(b) { return {brand: b.brand, version: b.version + ".0.0.0"}; }),
-        mobile: false,
+        mobile: this.mobile,
         model: "",
-        platform: globalThis.__obscura_ua_platform || "Windows",
+        platform: this.platform,
         platformVersion: globalThis.__obscura_ua_platform_version || "15.0.0",
         uaFullVersion: _chromeMajor() + ".0.0.0",
         wow64: false,
@@ -8868,8 +8886,8 @@ globalThis.navigator = {
   // Cache plugins/mimeTypes so navigator.plugins === navigator.plugins.
   // A Plugin is array-like and index 0 is its first MimeType, so pages read
   // navigator.plugins[i][0].type; an empty list made that undefined. Every
-  // plugin indexes the same two mime type objects navigator.mimeTypes exposes,
-  // and each one points back at the generic "PDF Viewer" plugin.
+  // plugin exposes its own MIME types, while navigator.mimeTypes keeps stable
+  // entries pointing back at the generic PDF Viewer plugin.
   var _pdfMimeTypes = [
     new MimeType("application/pdf", "Portable Document Format", "pdf", null),
     new MimeType("text/pdf", "Portable Document Format", "pdf", null),
@@ -8935,13 +8953,45 @@ globalThis.Notification = class Notification {
 globalThis.WebGLRenderingContext = class WebGLRenderingContext {};
 globalThis.WebGL2RenderingContext = class WebGL2RenderingContext {};
 
+let _screenOrientation = null;
+function _updateOrientation(screen) {
+  const type = _screenOrientation ? _screenOrientation[0] :
+    screen.height > screen.width ? 'portrait-primary' : 'landscape-primary';
+  const angle = _screenOrientation ? _screenOrientation[1] : 0;
+  const current = screen.orientation;
+  if (current.type === type && current.angle === angle) return;
+  current.type = type;
+  current.angle = angle;
+  if (_eventTargetListeners.has(current) && !_orientationChangePending) {
+    _orientationChangePending = true;
+    setTimeout(() => {
+      _orientationChangePending = false;
+      _eventTargetDispatch(current, globalThis.__obscura_markTrusted(new Event('change')));
+    }, 0);
+  }
+}
+let _orientationChangePending = false;
+class ScreenOrientation {
+  type = 'landscape-primary';
+  angle = 0;
+  #change = null;
+  get onchange() { return this.#change; }
+  set onchange(fn) {
+    if (this.#change) this.removeEventListener('change', this.#change);
+    this.#change = typeof fn === 'function' ? fn : null;
+    if (this.#change) this.addEventListener('change', this.#change);
+  }
+  addEventListener(type, fn, opts) { _eventTargetAdd(this, type, fn, opts); }
+  removeEventListener(type, fn, opts) { _eventTargetRemove(this, type, fn, opts); }
+  dispatchEvent(event) { return _eventTargetDispatch(this, event, true); }
+}
 class Screen {
   constructor(w, h, availW, availH) {
     this._w = w; this._h = h;
     this._availW = availW === undefined ? w : availW;
     this._availH = availH === undefined ? h - 40 : availH;
     this.colorDepth = 24; this.pixelDepth = 24; this.availTop = 0; this.availLeft = 0;
-    this.orientation = {type:'landscape-primary',angle:0,addEventListener(){},removeEventListener(){},dispatchEvent(event){_demoteAuthorEvent(event);return true;}};
+    this.orientation = new ScreenOrientation();
   }
   get width() { return this._w; }
   get height() { return this._h; }
@@ -8963,8 +9013,11 @@ function _applyScreenSize(w, h, emulated) {
   } else {
     globalThis.screen = new Screen(w, h, w, emulated ? h : h - 40);
   }
-  globalThis.outerWidth = Math.max(w, globalThis.innerWidth);
-  globalThis.outerHeight = Math.max(globalThis.screen.availHeight, globalThis.innerHeight);
+  _updateOrientation(globalThis.screen);
+  if (!globalThis.visualViewport || globalThis.visualViewport.scale === 1) {
+    globalThis.outerWidth = Math.max(w, globalThis.innerWidth);
+    globalThis.outerHeight = Math.max(globalThis.screen.availHeight, globalThis.innerHeight);
+  }
 }
 globalThis.__obscura_set_screen_override = function(w, h, emulated) {
   globalThis.__obscura_screen_emulated = !!emulated;
@@ -10434,6 +10487,7 @@ function _evaluateMediaDimension(feature) {
 
 let _prefersDark = false;
 let _prefersReducedMotion = false;
+let _deviceScale = 1;
 
 function _evaluateMediaFeature(raw) {
   let feature = raw.trim().toLowerCase();
@@ -10456,10 +10510,18 @@ function _evaluateMediaFeature(raw) {
   match = feature.match(/^prefers-reduced-motion\s*:\s*(reduce|no-preference)$/);
   if (match) return match[1] === (_prefersReducedMotion ? 'reduce' : 'no-preference');
 
+  if (feature === 'pointer' || feature === 'any-pointer') return true;
+  match = feature.match(/^(?:(min|max)-)?resolution\s*:\s*([+]?(?:\d*\.)?\d+)(dppx|dpi|dpcm|x)$/);
+  if (match) {
+    const dppx = Math.fround(Number(match[2]) * (match[3] === 'dpi' ? 1/96 : match[3] === 'dpcm' ? 2.54/96 : 1));
+    return match[1] === 'min' ? _deviceScale >= dppx :
+      match[1] === 'max' ? _deviceScale <= dppx : _deviceScale === dppx;
+  }
+  if (feature === 'hover' || feature === 'any-hover') return !_touchPoints;
   match = feature.match(/^(pointer|any-pointer)\s*:\s*(none|coarse|fine)$/);
-  if (match) return match[2] === 'fine';
+  if (match) return match[2] === (_touchPoints ? 'coarse' : 'fine');
   match = feature.match(/^(hover|any-hover)\s*:\s*(none|hover)$/);
-  if (match) return match[2] === 'hover';
+  if (match) return match[2] === (_touchPoints ? 'none' : 'hover');
 
   if (feature === 'color') return true;
   match = feature.match(/^color\s*:\s*(\d+)$/);
@@ -10517,9 +10579,19 @@ const _mediaQueries = new Set();
 // code does not retain the object returned from matchMedia().
 const _activeMediaQueries = new Set();
 const _mediaQueryState = new WeakMap();
-globalThis.__obscura_update_media_preferences = () => {
-  _prefersDark = !!_domParse("prefers_dark");
-  _prefersReducedMotion = !!_domParse("prefers_reduced_motion");
+globalThis.__obscura_update_media_preferences = (phase) => {
+  const prefs = _domParse("media_preferences", phase);
+  if (prefs) {
+    _prefersReducedMotion = prefs.reduce;
+    _prefersDark = prefs.dark;
+    _touchPoints = prefs.points;
+    _deviceScale = Math.fround(prefs.scale);
+    globalThis.devicePixelRatio = prefs.scale;
+    _screenOrientation = prefs.orientation;
+    _updateOrientation(globalThis.screen);
+    if (_touchPoints && !_touchInstalled) _installTouchEvents();
+    if (!_touchPoints) _contacts = null;
+  }
   globalThis.__obscura_recompute_media_queries();
 };
 globalThis.__obscura_recompute_media_queries = () => {
@@ -11774,9 +11846,7 @@ class CustomElementRegistry {
     // this, lit / MusicKit / Polymer components never wire up their
     // shadow DOM or render, leaving heavy chunks of YouTube,
     // music.apple.com, and any web-component site as empty shells.
-    // The upgrade runs outside the defining window: browsers enqueue it, so
-    // a constructor may define another element, and AMP's runtime aborted on
-    // dictionary.cambridge.org while the flag was still set.
+    // Upgrade outside the defining window so a constructor can define another element.
     try {
       const matches = globalThis.document?.querySelectorAll(name) || [];
       for (const el of matches) this._upgradeElement(el, cls);
@@ -12617,6 +12687,181 @@ globalThis.UIEvent = class extends Event {
     this.detail=detail||0;
   }
 };
+// Install the touch surface only for pages with a touch input device.
+function _installTouchEvents() {
+  class Touch {
+    constructor(init) {
+      if (!init || init.identifier === undefined || !(init.target instanceof EventTarget)) {
+        throw new TypeError("Touch requires an identifier and target");
+      }
+      this.identifier = init.identifier | 0;
+      this.target = init.target;
+      for (const key of ['clientX','clientY','pageX','pageY','screenX','screenY',
+                         'radiusX','radiusY','rotationAngle','force']) {
+        this[key] = Number(init[key] ?? 0);
+      }
+      Object.freeze(this);
+    }
+  }
+  const token = {};
+  class TouchList {
+    constructor(key, touches) {
+      if (key !== token) throw new TypeError('Illegal constructor');
+      let length = 0;
+      for (const touch of touches) {
+        if (!(touch instanceof Touch)) throw new TypeError('Expected a Touch');
+        this[length++] = touch;
+      }
+      Object.defineProperty(this, 'length', {value:length});
+      Object.freeze(this);
+    }
+    item(i) { return this[i >>> 0] ?? null; }
+    [Symbol.iterator]() { return Array.prototype.values.call(this); }
+  }
+  class TouchEvent extends UIEvent {
+    constructor(type, init={}) {
+      super(type, init);
+      for (const key of ['touches','targetTouches','changedTouches']) {
+        this[key] = new TouchList(token, init[key] ?? []);
+      }
+      for (const key of ['altKey','ctrlKey','metaKey','shiftKey']) this[key] = !!init[key];
+    }
+  }
+  Object.assign(globalThis, {Touch, TouchList, TouchEvent});
+  // Enabling touch on a live document must preserve existing author properties.
+  for (const [proto, kind] of [[Element.prototype, 'element'], [Document.prototype, 'document'], [globalThis, 'window']]) {
+    for (const name of ['ontouchstart', 'ontouchmove', 'ontouchend', 'ontouchcancel']) {
+      if (name in proto) continue;
+      Object.defineProperty(proto, name, {
+        enumerable: true, configurable: true,
+        get() { return _eventHandlerGet.call(this, name, kind); },
+        set(value) { _eventHandlerSet.call(this, name, kind, value); },
+      });
+    }
+  }
+
+  let nextPointer = 2;
+  function fire(target, event) {
+    return _dispatchDomEvent(target, globalThis.__obscura_markTrusted(event));
+  }
+  function panTarget(target, dx, dy) {
+    let pane = null;
+    for (let el=target; el && el !== document.scrollingElement; el=el.parentElement) {
+      const style = getComputedStyle(el);
+      const action = style.touchAction || el.style.touchAction;
+      if (action === 'none' || (action === 'pan-x' && Math.abs(dy) > Math.abs(dx))
+          || (action === 'pan-y' && Math.abs(dx) > Math.abs(dy))) return null;
+      if (!pane && ((dy && /^(auto|scroll|overlay)$/.test(style.overflowY) && el.scrollHeight > el.clientHeight)
+          || (dx && /^(auto|scroll|overlay)$/.test(style.overflowX) && el.scrollWidth > el.clientWidth))) pane = el;
+    }
+    return pane || globalThis;
+  }
+  function activate(target, init) {
+    if (!target.isConnected || _isActuallyDisabled(target)) return;
+    const mouse = (type, detail=0, buttons=0) => fire(target, new MouseEvent(type, {
+      ...init, detail, buttons, bubbles:type !== 'mouseenter'
+    }));
+    mouse('mouseover');
+    mouse('mouseenter');
+    mouse('mousemove');
+    if (mouse('mousedown', 1, 1)) {
+      const control = globalThis.__obscura_interactiveHost(target) || target.closest('[tabindex]');
+      if (control) control.focus();
+      else if (document.activeElement !== document.body) document.activeElement?.blur();
+    }
+    mouse('mouseup', 1);
+    _nativeElementClick.call(target, _TRUSTED_ACTIVATION, new PointerEvent('click', {...init, detail:1}));
+  }
+
+  Object.defineProperty(globalThis, '__obscura_dispatchTouch', {value(type, points, modifiers, dx, dy) {
+    if (!_touchPoints) throw new Error('Touch input is disabled');
+    const start = type === 'touchStart', move = type === 'touchMove', cancel = type === 'touchCancel';
+    if (start) {
+      if (_contacts) throw new Error('Touch already active');
+      if (points.length > _touchPoints) throw new Error('Too many touch points');
+      _contacts = new Map();
+    } else if (!_contacts) {
+      throw new Error('No active touch');
+    }
+    const contacts = _contacts;
+    if (move && points.some((p,i)=>!contacts.has(p.id ?? i))) throw new Error('Unknown touch point');
+    const end = !start && !move;
+    if (end) _contacts = null;
+    const base = {bubbles:true, cancelable:!cancel, composed:true, view:globalThis,
+      altKey:!!(modifiers&1), ctrlKey:!!(modifiers&2), metaKey:!!(modifiers&4), shiftKey:!!(modifiers&8)};
+    const changed = [];
+    for (const [index, point] of points.entries()) {
+      const identifier = point.id ?? index;
+      const clientX = point.x - dx, clientY = point.y - dy;
+      let contact = contacts.get(identifier);
+      if (start) {
+        const target = globalThis.__obscura_inputElementFromPoint(clientX, clientY);
+        if (!target) continue;
+        contact = {target, pointerId:nextPointer++, isPrimary:index===0,
+          x:clientX, y:clientY, tap:points.length===1};
+        contacts.set(identifier, contact);
+      }
+      if (!contact) continue;
+      contact.touch = new Touch({identifier, target:contact.target, clientX, clientY,
+        pageX:clientX+scrollX, pageY:clientY+scrollY, screenX:point.x, screenY:point.y,
+        radiusX:point.radiusX ?? 1, radiusY:point.radiusY ?? 1,
+        rotationAngle:point.rotationAngle, force:point.force ?? 1});
+      changed.push(contact);
+    }
+    if (end) changed.push(...contacts.values());
+    // CDP reports one changed contact at a time, even for a batch.
+    const active = start ? [] : Array.from(contacts.values(), c=>c.touch);
+    for (const c of changed) {
+      const {target,touch:t,pointerId,isPrimary} = c;
+      if (start) active.push(t);
+      if (end) active.splice(active.indexOf(t), 1);
+      const init = {...base, pointerId, isPrimary, pointerType:'touch', clientX:t.clientX, clientY:t.clientY,
+        screenX:t.screenX, screenY:t.screenY, buttons:end?0:1, button:move?-1:0,
+        width:t.radiusX*2, height:t.radiusY*2, pressure:end?0:t.force};
+      const pointer = (name, bubbles=true) => fire(target, new PointerEvent(name, {...init,bubbles,composed:bubbles}));
+      if (start) {
+        pointer('pointerover');
+        pointer('pointerenter', false);
+        pointer('pointerdown');
+      } else if (move) {
+        if (!c.pane) pointer('pointermove');
+        // Keep a small amount of finger motion inside a tap.
+        if (c.tap && Math.hypot(t.clientX-c.x,t.clientY-c.y) <= 8) continue;
+        c.tap = false;
+      } else if (!c.pane) {
+        pointer(cancel ? 'pointercancel' : 'pointerup');
+        pointer('pointerout');
+        pointer('pointerleave', false);
+      }
+      const allowed = fire(target, new TouchEvent(type.toLowerCase(), {
+        ...base, touches:active, targetTouches:active.filter(touch=>touch.target===target), changedTouches:[t]
+      }));
+      if (!allowed) {
+        c.tap = false;
+        c.prevented = true;
+      }
+      if (move && contacts.size === 1 && !c.prevented) {
+        const dx = c.x - t.clientX, dy = c.y - t.clientY;
+        if (!c.pane) {
+          c.pane = panTarget(target, dx, dy);
+          if (c.pane) {
+            init.buttons = init.pressure = 0;
+            init.cancelable = false;
+            pointer('pointercancel');
+            pointer('pointerout');
+            pointer('pointerleave', false);
+          }
+        }
+        if (c.pane) c.pane.scrollBy(dx, dy);
+        c.x = t.clientX;
+        c.y = t.clientY;
+      }
+      if (end && !cancel && c.tap) activate(target,init);
+    }
+  }});
+  _touchInstalled = true;
+}
+
 // WheelEvent inherits all MouseEvent coordinates and modifier state. CDP
 // Input.dispatchMouseEvent supplies those fields and automation libraries use
 // them to distinguish wheel gestures over nested panes.
@@ -15378,6 +15623,7 @@ _markNative(HTMLScriptElement.supports);
       enumerable: true,
       configurable: true,
     });
+    if (name !== 'src') delete Element.prototype[name];
   }
 }
 
@@ -15991,6 +16237,7 @@ globalThis.HTMLCollection = class HTMLCollection extends Array {
     return new Proxy(c, _htmlCollectionProxy);
   }
 };
+Object.defineProperty(HTMLCollection.prototype, Symbol.toStringTag, {value: 'HTMLCollection', configurable: true});
 _markNative(HTMLCollection.prototype.item);
 _markNative(HTMLCollection.prototype.namedItem);
 // Shared (allocated once) Proxy traps for HTMLCollection named access. Indices,
@@ -17451,8 +17698,10 @@ function _ensureInitialFrameRealm(element, srcdoc) {
     delete child.__bootstrap;
     for (const name of ['__obscura_ua', '__obscura_platform', '__obscura_ua_platform',
                        '__obscura_ua_platform_version', '__obscura_stealth',
-                       '__obscura_geo_lat', '__obscura_geo_lon']) {
-      if (globalThis[name] !== undefined) child[name] = globalThis[name];
+                       '__obscura_geo_lat', '__obscura_geo_lon', '__obscura_screen_w',
+                       '__obscura_screen_h', '__obscura_screen_emulated']) {
+      const value = globalThis[name];
+      if (typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean') child[name] = value;
     }
     child.__obscura_frameId = id;
     child.__obscura_parentFrameId = _realmFrameId;
@@ -21273,7 +21522,7 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   _formControlSnapshots = new WeakMap();
   _scriptingEnabled = _domParse('scripting_enabled') !== false;
   _sandboxOpaqueOrigin = _domParse('sandbox_opaque_origin') === true;
-  globalThis.__obscura_update_media_preferences();
+  globalThis.__obscura_update_media_preferences("init");
   const caretMembers = _installCaretGeometry();
   __obscuraCore.ops.op_register_document_realm(
     Object.keys(caretMembers).length ? Object.freeze({ ..._documentMembers, ...caretMembers }) : _documentMembers,
@@ -21319,10 +21568,6 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
     ? globalThis.__obscura_viewport_h : sh - 80;
   _applyScreenSize(sw, sh, !!globalThis.__obscura_screen_emulated);
   globalThis.visualViewport = { width:vw, height:vh, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
-  // Screen dimensions do not determine the output device scale. The embedding
-  // browser applies an explicit device metric after page initialization; the
-  // standalone runtime has the same 1x default as Obscura's render surface.
-  globalThis.devicePixelRatio = 1;
   globalThis.innerWidth = vw; globalThis.innerHeight = vh;
   globalThis.outerWidth = Math.max(sw, vw);
   globalThis.outerHeight = Math.max(globalThis.screen.availHeight, vh);
