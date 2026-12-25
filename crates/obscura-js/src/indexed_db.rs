@@ -1,6 +1,7 @@
 //! Context-owned IndexedDB records. Transactions stage deltas, not copies of a database.
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -8,6 +9,16 @@ const MAX_HANDLES: usize = 1024;
 const MAX_CONNECTIONS: usize = 4096;
 const RECORD_OVERHEAD: usize = 96;
 type DatabaseKey = (String, String);
+
+/// One database as written to `{storage_dir}/indexedDB/<origin>.json`. Keys and
+/// values are the engine's own encoded strings, kept byte for byte.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredDatabase {
+    pub name: String,
+    pub version: u64,
+    pub schema: Vec<Value>,
+    pub records: BTreeMap<String, BTreeMap<String, String>>,
+}
 
 #[derive(Default)]
 struct Database {
@@ -38,6 +49,8 @@ struct Inner {
     databases: HashMap<DatabaseKey, Database>,
     transactions: HashMap<u64, Transaction>,
     notices: HashMap<u64, Vec<Value>>,
+    /// Databases committed or deleted since they were last written to a profile.
+    changed: HashSet<DatabaseKey>,
 }
 
 #[derive(Default)]
@@ -46,9 +59,125 @@ pub struct IndexedDbStorage {
     pending_notices: std::sync::atomic::AtomicBool,
 }
 
+fn record_bytes(key: &str, value: &str) -> usize { key.len() + value.len() + RECORD_OVERHEAD }
+
+fn schema_size(schema: &[Value]) -> Option<usize> { serde_json::to_vec(schema).ok().map(|bytes| bytes.len()) }
+
 impl IndexedDbStorage {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> { self.inner.lock().unwrap_or_else(|e| e.into_inner()) }
+
     pub fn has_pending_notifications(&self) -> bool {
         self.pending_notices.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn is_dirty(&self) -> bool { !self.lock().changed.is_empty() }
+
+    /// Install one origin's persisted databases into a fresh store. Refuses the
+    /// whole origin when anything is malformed or over the in-memory budgets,
+    /// so a damaged profile file can never half-load. Loaded data is not dirty.
+    pub fn load(&self, origin: &str, databases: Vec<StoredDatabase>) -> bool {
+        if origin == "null" { return false; }
+        let mut seen = HashSet::new();
+        let mut loaded = Vec::with_capacity(databases.len());
+        let mut added = 0usize;
+        for stored in databases {
+            if stored.version == 0 || stored.name.len() > 16 * 1024 || !seen.insert(stored.name.clone())
+                || stored.schema.len() > MAX_HANDLES { return false; }
+            let Some(schema_bytes) = schema_size(&stored.schema) else { return false };
+            let names: HashSet<&str> = stored.schema.iter().filter_map(|s| s.get("name").and_then(Value::as_str)).collect();
+            if names.len() != stored.schema.len() { return false; }
+            added = added.saturating_add(schema_bytes);
+            let mut records = HashMap::new();
+            for (store, entries) in stored.records {
+                if !names.contains(store.as_str()) { return false; }
+                let mut map = HashMap::with_capacity(entries.len());
+                for (key, value) in entries {
+                    if key.len() > 64 * 1024 || value.len() > 16 * 1024 * 1024 { return false; }
+                    added = added.saturating_add(record_bytes(&key, &value));
+                    map.insert(key, value);
+                }
+                records.insert(store, map);
+            }
+            if added > MAX_BYTES { return false; }
+            loaded.push((stored.name, Database { version: stored.version, schema: stored.schema, records, schema_bytes, ..Default::default() }));
+        }
+        let mut inner = self.lock();
+        let existing: Vec<DatabaseKey> = inner.databases.keys().filter(|(o, _)| o == origin).cloned().collect();
+        if existing.iter().any(|key| inner.databases.get(key).is_some_and(|db| db.version > 0)) { return false; }
+        if inner.bytes.saturating_add(added) > MAX_BYTES
+            || inner.databases.len() + loaded.len() > MAX_HANDLES { return false; }
+        inner.bytes += added;
+        for (name, db) in loaded { inner.databases.insert((origin.to_string(), name), db); }
+        true
+    }
+
+    /// Hand every origin with unsaved changes to `write`, with all of that
+    /// origin's live databases (an empty list means the file should go). An
+    /// origin is marked clean only when `write` reports success.
+    pub fn flush_changed(&self, mut write: impl FnMut(&str, &[StoredDatabase]) -> bool) {
+        let mut inner = self.lock();
+        let mut origins: Vec<String> = inner.changed.iter().map(|(origin, _)| origin.clone()).collect();
+        origins.sort();
+        origins.dedup();
+        for origin in origins {
+            let mut names: Vec<&String> = inner.databases.iter()
+                .filter(|((o, _), db)| *o == origin && db.version > 0).map(|((_, name), _)| name).collect();
+            names.sort();
+            let stored: Vec<StoredDatabase> = names.into_iter().map(|name| {
+                let db = &inner.databases[&(origin.clone(), name.clone())];
+                StoredDatabase {
+                    name: name.clone(), version: db.version, schema: db.schema.clone(),
+                    records: db.records.iter().map(|(store, records)|
+                        (store.clone(), records.iter().map(|(k, v)| (k.clone(), v.clone())).collect())).collect(),
+                }
+            }).collect();
+            if write(&origin, &stored) { inner.changed.retain(|(o, _)| *o != origin); }
+        }
+    }
+
+    /// Committed data only, with no connections, transactions or pending work:
+    /// the private starting state of one CDP connection.
+    pub fn isolated_snapshot(&self) -> Self {
+        let inner = self.lock();
+        let databases = inner.databases.iter().filter(|(_, db)| db.version > 0).map(|(key, db)| (key.clone(),
+            Database { version: db.version, schema: db.schema.clone(), records: db.records.clone(),
+                schema_bytes: db.schema_bytes, ..Default::default() })).collect();
+        Self { inner: Mutex::new(Inner { bytes: inner.bytes, databases, ..Default::default() }), ..Default::default() }
+    }
+
+    /// Copy the databases `current` changed into this store, replacing or
+    /// deleting each whole database (last writer wins per database). A database
+    /// with an open connection here is left alone and the call returns false.
+    pub fn merge_changes(&self, current: &Self) -> bool {
+        let changed: Vec<(DatabaseKey, Option<StoredDatabase>)> = {
+            let current = current.lock();
+            current.changed.iter().map(|key| (key.clone(), current.databases.get(key).filter(|db| db.version > 0).map(|db|
+                StoredDatabase { name: key.1.clone(), version: db.version, schema: db.schema.clone(),
+                    records: db.records.iter().map(|(s, r)| (s.clone(), r.iter().map(|(k, v)| (k.clone(), v.clone())).collect())).collect() }))).collect()
+        };
+        let mut inner = self.lock();
+        let mut accepted = true;
+        for (key, stored) in changed {
+            if inner.databases.get(&key).is_some_and(|db| !db.connections.is_empty() || !db.queue.is_empty()) { accepted = false; continue; }
+            let old = inner.databases.get(&key).map_or(0, Database::total_bytes);
+            let new = stored.map(|stored| {
+                let schema_bytes = schema_size(&stored.schema).unwrap_or(0);
+                Database { version: stored.version, schema: stored.schema, schema_bytes,
+                    records: stored.records.into_iter().map(|(s, r)| (s, r.into_iter().collect())).collect(), ..Default::default() }
+            });
+            let size = new.as_ref().map_or(0, Database::total_bytes);
+            if inner.bytes.saturating_sub(old).saturating_add(size) > MAX_BYTES { accepted = false; continue; }
+            inner.bytes = inner.bytes.saturating_sub(old).saturating_add(size);
+            match new { Some(db) => { inner.databases.insert(key.clone(), db); } None => { inner.databases.remove(&key); } }
+            inner.changed.insert(key);
+        }
+        accepted
+    }
+}
+
+impl Database {
+    fn total_bytes(&self) -> usize {
+        self.schema_bytes + self.records.values().flat_map(|s| s.iter()).map(|(k, v)| record_bytes(k, v)).sum::<usize>()
     }
 }
 
@@ -124,11 +253,13 @@ impl Inner {
                 let Some(db) = self.databases.get(&key) else { return Ok(json!(true)); };
                 if !db.connections.is_empty() || !db.queue.is_empty() { return Ok(json!(false)); }
                 if let Some(db) = self.databases.get_mut(&key) {
+                    let existed = db.version > 0;
                     self.bytes = self.bytes.saturating_sub(db.schema_bytes);
                     for store in db.records.values() {
                         for (k, v) in store { self.bytes = self.bytes.saturating_sub(k.len() + v.len() + RECORD_OVERHEAD); }
                     }
                     db.records.clear(); db.schema.clear(); db.schema_bytes = 0; db.version = 0;
+                    if existed { self.changed.insert(key); }
                 }
                 return Ok(json!(true));
             }
@@ -245,6 +376,7 @@ impl Inner {
             if let Some(version) = version { db.version = version; }
             db.queue.pop_front();
             self.bytes = bytes;
+            self.changed.insert(tx.database);
             return Ok(Value::Null);
         }
         let store = text(&data, "store")?.to_string();
