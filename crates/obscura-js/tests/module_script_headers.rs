@@ -59,7 +59,7 @@ fn header(request: &str, name: &str) -> Option<String> {
 async fn a_dynamic_import_is_fetched_with_browser_script_headers() {
     let (origin, requests) = spawn_server();
     let document_url = format!("{origin}/page");
-    let mut runtime = ObscuraJsRuntime::new();
+    let mut runtime = ObscuraJsRuntime::with_base_url(&document_url);
     runtime.set_dom(obscura_dom::parse_html("<!doctype html><html><body></body></html>"));
     runtime.set_url(&document_url);
     let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
