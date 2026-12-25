@@ -365,6 +365,7 @@ impl Inner {
             let tx = self.transactions.remove(&id).ok_or("TransactionInactiveError")?;
             self.pending_bytes = self.pending_bytes.saturating_sub(tx.pending_bytes);
             let db = self.databases.get_mut(&tx.database).ok_or("InvalidStateError")?;
+            let modified = version.is_some() || !tx.writes.is_empty() || !tx.cleared.is_empty();
             db.records.retain(|name, _| names.contains(name) && !tx.cleared.contains(name));
             for ((store, key), value) in tx.writes {
                 if !names.contains(&store) { continue; }
@@ -376,7 +377,7 @@ impl Inner {
             if let Some(version) = version { db.version = version; }
             db.queue.pop_front();
             self.bytes = bytes;
-            self.changed.insert(tx.database);
+            if modified { self.changed.insert(tx.database); }
             return Ok(Value::Null);
         }
         let store = text(&data, "store")?.to_string();

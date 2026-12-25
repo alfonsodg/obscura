@@ -40,12 +40,13 @@ obscura serve --port 9223 --identity alice
 obscura --identity alice mcp
 ```
 
-Cookies and `localStorage` persist in the identity's storage directory, so a
+Cookies, `localStorage` and IndexedDB persist in the identity's storage directory, so a
 login made once through `serve` is still there on the next run. See
 [Persist cookies and storage](Persist-cookies-and-storage.md).
 
-`scrape` uses the identity settings except for its storage directory. Multiworker `serve` does not
-forward the storage directory to its workers either.
+`scrape` uses the identity settings except for its storage directory. Multiworker `serve` gives each
+worker its own profile under `<storage-dir>/workers/<n>`; see
+[Persist cookies and storage](Persist-cookies-and-storage.md#server).
 
 ## Precedence
 
