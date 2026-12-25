@@ -84,6 +84,13 @@ impl AutoAttachSubscription {
         }
         false
     }
+
+    /// Whether this subscription attaches a page. Obscura exposes no tab
+    /// targets, so a page also stands in for its tab: Puppeteer subscribes with
+    /// pages excluded and tabs included and expects each tab to bring its page.
+    pub(crate) fn matches_page(&self) -> bool {
+        self.matches("page") || self.matches("tab")
+    }
 }
 
 pub struct CdpContext {
