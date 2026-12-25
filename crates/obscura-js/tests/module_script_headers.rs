@@ -75,7 +75,7 @@ async fn a_dynamic_import_is_fetched_with_browser_script_headers() {
         )
         .await
         .expect("module evaluation");
-    assert_eq!(runtime.evaluate("__imported").unwrap(), serde_json::json!(7));
+    assert_eq!(runtime.evaluate("__imported").unwrap().as_f64(), Some(7.0));
 
     let logged = requests.lock().unwrap().clone();
     assert_eq!(logged.len(), 1, "expected one request: {logged:?}");
