@@ -2346,6 +2346,17 @@ impl ObscuraJsRuntime {
         root_scroll: (f32, f32),
         paint_backgrounds: bool,
     ) -> Result<Vec<u8>, obscura_render::CaptureError> {
+        self.screenshot_prepared_region_at_scroll_with_text_runs(region, root_scroll, paint_backgrounds)
+            .map(|(png, _)| png)
+    }
+
+    #[cfg(feature = "render")]
+    pub fn screenshot_prepared_region_at_scroll_with_text_runs(
+        &self,
+        region: obscura_render::CaptureRegion,
+        root_scroll: (f32, f32),
+        paint_backgrounds: bool,
+    ) -> Result<(Vec<u8>, Vec<obscura_render::inline::PaintedTextRun>), obscura_render::CaptureError> {
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
@@ -2372,7 +2383,7 @@ impl ObscuraJsRuntime {
                     (region.width, region.height),
                 );
             let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
-            obscura_render::screenshot_prepared_region_with_scroll_and_backgrounds_and_canvas_surfaces(
+            obscura_render::screenshot_prepared_region_with_text_runs(
                 dom,
                 prepared_render
                     .as_mut()

@@ -836,7 +836,7 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
             }),
             json!({
                 "name": "browser_pdf",
-                "description": "Export the current rendered document as a paginated raster PDF using print media and bounded PDF defaults.",
+                "description": "Export the current rendered document as a paginated raster PDF with an invisible text layer using print media and bounded PDF defaults.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

@@ -7864,6 +7864,32 @@ pub fn screenshot_prepared_region_with_scroll_and_backgrounds_and_canvas_surface
     result
 }
 
+/// Same capture as `screenshot_prepared_region_with_scroll_and_backgrounds_and_canvas_surfaces`,
+/// also returning the text it painted, in region coordinates, for PDF export's
+/// invisible text layer. The PNG is identical to the plain capture.
+pub fn screenshot_prepared_region_with_text_runs(
+    tree: &DomTree,
+    prepared: &mut PreparedRender,
+    resources: &mut RenderResourceCache,
+    scroll: &ResolvedScrollState,
+    region: CaptureRegion,
+    paint_backgrounds: bool,
+    canvas_surfaces: &dyn CanvasSurfaceSource,
+) -> Result<(Vec<u8>, Vec<crate::inline::PaintedTextRun>), CaptureError> {
+    prepared.layout.text_engine.begin_text_capture();
+    let result = screenshot_prepared_region_with_scroll_and_backgrounds_and_canvas_surfaces(
+        tree,
+        prepared,
+        resources,
+        scroll,
+        region,
+        paint_backgrounds,
+        canvas_surfaces,
+    );
+    let runs = prepared.layout.text_engine.finish_text_capture();
+    result.map(|png| (png, runs))
+}
+
 struct PrintEconomyStyleSnapshot {
     background_color: Option<[u8; 4]>,
     background_gradient: Option<(f32, Vec<([u8; 4], Option<f32>)>)>,

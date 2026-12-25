@@ -6,6 +6,8 @@ pub mod lifecycle;
 pub mod page;
 #[cfg(feature = "render")]
 pub mod pdf;
+#[cfg(feature = "render")]
+mod pdf_text;
 pub mod profiles;
 
 pub use context::BrowserContext;

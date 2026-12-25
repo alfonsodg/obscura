@@ -9,6 +9,7 @@ use std::io;
 use image::ImageEncoder as _;
 use obscura_js::CaptureRegion;
 
+use crate::pdf_text::{PageText, TextLayer};
 use crate::Page;
 
 const POINTS_PER_INCH: f32 = 72.0;
@@ -93,6 +94,8 @@ struct RasterPage {
     rgb: image::RgbImage,
     draw_width_pt: f32,
     draw_height_pt: f32,
+    /// Text painted into this slice, for the invisible text layer.
+    text: Option<PageText>,
     #[cfg(test)]
     _lifetime_probe: Option<std::rc::Rc<()>>,
 }
@@ -347,8 +350,8 @@ impl Page {
                     let page_index = selected_pages[output_page_index];
                     let y = page_index as f32 * plan.css_page_height;
                     let slice_height = (content_height - y).min(plan.css_page_height);
-                    let png = js
-                        .screenshot_prepared_region_at_scroll_with_backgrounds(
+                    let (png, runs) = js
+                        .screenshot_prepared_region_at_scroll_with_text_runs(
                             CaptureRegion::new(0.0, y, content_width, slice_height, 1.0),
                             (0.0, y),
                             options.print_background,
@@ -367,6 +370,11 @@ impl Page {
                         rgb,
                         draw_width_pt: content_width * plan.points_per_css_pixel,
                         draw_height_pt: slice_height * plan.points_per_css_pixel,
+                        text: (!runs.is_empty()).then(|| PageText {
+                            runs,
+                            points_per_css_pixel: plan.points_per_css_pixel,
+                            slice_height_css: slice_height,
+                        }),
                         #[cfg(test)]
                         _lifetime_probe: None,
                     })
@@ -404,21 +412,26 @@ fn encode_pdf_pages(
     let pages_dictionary = format!("<< /Type /Pages /Count {page_count} /Kids [{kids}] >>");
     writer.write_object(2, pages_dictionary.as_bytes())?;
 
+    let mut layer = TextLayer::default();
+    let mut pending_pages = Vec::with_capacity(page_count);
     for index in 0..page_count {
         let page = page_source(index)?;
         let page_id = 3 + index * 3;
         let content_id = page_id + 1;
         let image_id = page_id + 2;
-        let page_dictionary = format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width:.3} {page_height:.3}] /Resources << /XObject << /Im0 {image_id} 0 R >> >> /Contents {content_id} 0 R >>"
-        );
-        writer.write_object(page_id, page_dictionary.as_bytes())?;
 
         let draw_y = bottom + printable_height - page.draw_height_pt;
-        let commands = format!(
+        let mut commands = format!(
             "q\n{:.3} 0 0 {:.3} {:.3} {:.3} cm\n/Im0 Do\nQ\n",
             page.draw_width_pt, page.draw_height_pt, left, draw_y,
         );
+        let mut fonts = std::collections::BTreeSet::new();
+        if let Some(text) = &page.text {
+            let (text_commands, used) =
+                layer.page_commands(text, left, draw_y + page.draw_height_pt);
+            commands.push_str(&text_commands);
+            fonts = used;
+        }
         let content = format!(
             "<< /Length {} >>\nstream\n{}endstream",
             commands.len(),
@@ -426,8 +439,41 @@ fn encode_pdf_pages(
         );
         writer.write_object(content_id, content.as_bytes())?;
         writer.write_rgb_image(image_id, &page.rgb)?;
+        pending_pages.push((page_id, content_id, image_id, fonts));
         // `page`, including its decoded RGB raster, is dropped here before
         // the next page is captured. Only the bounded final PDF survives.
+    }
+
+    // Fonts are shared by the whole document, so they and the page
+    // dictionaries that name them are written once every page is known.
+    let first_font_id = 3 + page_count * 3;
+    for font in 0..layer.font_count() {
+        let font_id = first_font_id + font * 2;
+        let cmap = layer.to_unicode_cmap(font);
+        writer.write_object(
+            font_id,
+            layer.font_dictionary(font, font_id + 1).as_bytes(),
+        )?;
+        writer.write_object(
+            font_id + 1,
+            format!("<< /Length {} >>\nstream\n{}endstream", cmap.len(), cmap).as_bytes(),
+        )?;
+    }
+    for (page_id, content_id, image_id, fonts) in pending_pages {
+        let font_resources = if fonts.is_empty() {
+            String::new()
+        } else {
+            let entries = fonts
+                .iter()
+                .map(|font| format!("/TL{font} {} 0 R", first_font_id + font * 2))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(" /Font << {entries} >>")
+        };
+        let page_dictionary = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width:.3} {page_height:.3}] /Resources << /XObject << /Im0 {image_id} 0 R >>{font_resources} >> /Contents {content_id} 0 R >>"
+        );
+        writer.write_object(page_id, page_dictionary.as_bytes())?;
     }
 
     writer.finish()
@@ -466,7 +512,14 @@ impl PdfWriter {
         Ok(())
     }
 
+    fn ensure_id(&mut self, id: usize) {
+        if id >= self.offsets.len() {
+            self.offsets.resize(id + 1, 0);
+        }
+    }
+
     fn write_object(&mut self, id: usize, body: &[u8]) -> Result<(), RasterPdfError> {
+        self.ensure_id(id);
         self.offsets[id] = self.output.len();
         self.append(format!("{id} 0 obj\n").as_bytes())?;
         self.append(body)?;
@@ -855,6 +908,165 @@ mod tests {
         assert!(channel_near(*selected[1].get_pixel(50, 20), [32, 80, 224]));
     }
 
+    fn text_page(html: &str, name: &str) -> crate::Page {
+        let context = std::sync::Arc::new(crate::BrowserContext::new(name.to_string()));
+        let mut page = crate::Page::new(format!("{name}-page"), context);
+        page.set_viewport((200.0, 100.0));
+        let mut runtime = obscura_js::runtime::ObscuraJsRuntime::new();
+        runtime.set_dom(obscura_dom::parse_html(html));
+        runtime.set_url("https://example.test/pdf-text");
+        runtime.set_viewport(200.0, 100.0);
+        runtime.run_page_init();
+        page.js = Some(runtime);
+        page
+    }
+
+    fn text_options() -> RasterPdfOptions {
+        RasterPdfOptions {
+            print_background: true,
+            paper_width_in: 200.0 / POINTS_PER_INCH,
+            paper_height_in: 100.0 / POINTS_PER_INCH,
+            margin_top_in: 0.0,
+            margin_bottom_in: 0.0,
+            margin_left_in: 0.0,
+            margin_right_in: 0.0,
+            ..RasterPdfOptions::default()
+        }
+    }
+
+    /// Read the text operators back out of the produced PDF: per page, the
+    /// decoded text with its Tm origin. Decoding uses the ToUnicode CMaps
+    /// written into the same file, never an external tool.
+    fn extract_text_layer(pdf: &[u8]) -> Vec<Vec<(f32, f32, String)>> {
+        let source = String::from_utf8_lossy(pdf).into_owned();
+        let mut fonts: Vec<std::collections::HashMap<u8, String>> = Vec::new();
+        for cmap in source.split("beginbfchar\n").skip(1) {
+            let body = cmap.split("endbfchar").next().unwrap();
+            let mut map = std::collections::HashMap::new();
+            for line in body.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() != 2 {
+                    continue;
+                }
+                let code = u8::from_str_radix(parts[0].trim_matches(|c| c == '<' || c == '>'), 16).unwrap();
+                let hex = parts[1].trim_matches(|c| c == '<' || c == '>');
+                let units: Vec<u16> = (0..hex.len())
+                    .step_by(4)
+                    .map(|i| u16::from_str_radix(&hex[i..i + 4], 16).unwrap())
+                    .collect();
+                map.insert(code, String::from_utf16(&units).unwrap());
+            }
+            // blocks of 100 belong to the same font; merge consecutive ones
+            match fonts.last_mut() {
+                Some(last) if last.len() % 100 == 0 && !last.is_empty() => last.extend(map),
+                _ => fonts.push(map),
+            }
+        }
+        let font = fonts.first().cloned().unwrap_or_default();
+        let mut pages = Vec::new();
+        for part in source.split("/Im0 Do\nQ\n").skip(1) {
+            let stream = part.split("endstream").next().unwrap();
+            let mut runs = Vec::new();
+            let mut origin = (0.0f32, 0.0f32);
+            for line in stream.lines() {
+                if let Some(tm) = line.strip_suffix(" Tm") {
+                    let nums: Vec<f32> = tm.split_whitespace().map(|n| n.parse().unwrap()).collect();
+                    origin = (nums[4], nums[5]);
+                } else if let Some(hex) = line.strip_suffix("> Tj") {
+                    let hex = hex.trim_start_matches('<');
+                    let text: String = (0..hex.len())
+                        .step_by(2)
+                        .map(|i| font[&u8::from_str_radix(&hex[i..i + 2], 16).unwrap()].clone())
+                        .collect();
+                    runs.push((origin.0, origin.1, text));
+                }
+            }
+            pages.push(runs);
+        }
+        pages
+    }
+
+    #[test]
+    fn text_layer_extracts_unicode_in_reading_order_at_layout_positions() {
+        let page = text_page(
+            r#"<html style="margin:0"><body style="margin:0;width:200px;height:100px;font:20px sans-serif">
+                <p style="margin:0;position:absolute;left:10px;top:10px">Hello world</p>
+                <p style="margin:0;position:absolute;left:10px;top:50px">Café déjà vu ñ</p>
+            </body></html>"#,
+            "pdf-text",
+        );
+        let pdf = page.raster_pdf(text_options()).expect("PDF with text");
+        let layer = extract_text_layer(&pdf);
+        assert_eq!(layer.len(), 1);
+        let texts: Vec<&str> = layer[0].iter().map(|run| run.2.as_str()).collect();
+        assert_eq!(texts, ["Hello world", "Café déjà vu ñ"]);
+        let (x0, y0, _) = layer[0][0];
+        let (x1, y1, _) = layer[0][1];
+        // 1 CSS px is 1 pt here; PDF y grows upward, baselines sit inside the line boxes.
+        assert!((x0 - 10.0).abs() < 1.5 && (x1 - 10.0).abs() < 1.5, "x: {x0} {x1}");
+        assert!(y0 < 100.0 - 10.0 && y0 > 100.0 - 10.0 - 25.0, "first baseline {y0}");
+        assert!(y1 < 100.0 - 50.0 && y1 > 100.0 - 50.0 - 25.0, "second baseline {y1}");
+        assert!(y0 > y1, "reading order is top to bottom");
+        let source = String::from_utf8_lossy(&pdf);
+        assert!(source.contains("3 Tr"));
+        assert!(source.contains("/ToUnicode"));
+    }
+
+    #[test]
+    fn text_layer_keeps_the_raster_identical() {
+        let page = text_page(
+            r#"<html style="margin:0"><body style="margin:0;width:200px;height:100px;font:20px sans-serif">
+                <p style="margin:0">Raster stays</p></body></html>"#,
+            "pdf-text-raster",
+        );
+        let js = page.js.as_ref().unwrap();
+        let region = CaptureRegion::new(0.0, 0.0, 200.0, 100.0, 1.0);
+        let plain = js
+            .screenshot_prepared_region_at_scroll_with_backgrounds(region, (0.0, 0.0), true)
+            .unwrap();
+        let (with_text, runs) = js
+            .screenshot_prepared_region_at_scroll_with_text_runs(region, (0.0, 0.0), true)
+            .unwrap();
+        assert_eq!(plain, with_text);
+        assert!(runs.iter().any(|run| run.text == "Raster stays"));
+    }
+
+    #[test]
+    fn text_layer_is_per_page_without_duplicates() {
+        let mut body = String::new();
+        for (index, word) in ["alpha", "bravo", "charlie"].iter().enumerate() {
+            body.push_str(&format!(
+                r#"<p style="margin:0;position:absolute;left:5px;top:{}px">{word}</p>"#,
+                index * 100 + 20
+            ));
+        }
+        let page = text_page(
+            &format!(
+                r#"<html style="margin:0"><body style="margin:0;width:200px;height:300px;font:16px sans-serif">{body}</body></html>"#
+            ),
+            "pdf-text-pages",
+        );
+        let layer = extract_text_layer(&page.raster_pdf(text_options()).unwrap());
+        let texts: Vec<Vec<&str>> = layer
+            .iter()
+            .map(|runs| runs.iter().map(|run| run.2.as_str()).collect())
+            .collect();
+        assert_eq!(texts, [vec!["alpha"], vec!["bravo"], vec!["charlie"]]);
+    }
+
+    #[test]
+    fn pages_without_text_get_no_fonts_or_text_operators() {
+        let page = text_page(
+            r#"<html style="margin:0"><body style="margin:0;width:200px;height:100px;background:#38f"></body></html>"#,
+            "pdf-no-text",
+        );
+        let pdf = page.raster_pdf(text_options()).unwrap();
+        let source = String::from_utf8_lossy(&pdf);
+        assert!(!source.contains("/Font"));
+        assert!(!source.contains(" Tj"));
+        assert!(!source.contains("ToUnicode"));
+    }
+
     #[test]
     fn raster_pdf_selects_print_media_and_restores_screen_render_state() {
         let context = std::sync::Arc::new(crate::BrowserContext::new("pdf-media".to_string()));
@@ -987,6 +1199,7 @@ mod tests {
                 rgb: image::RgbImage::from_pixel(2, 3, image::Rgb([10, 20, 30])),
                 draw_width_pt: 100.0,
                 draw_height_pt: 150.0,
+                text: None,
                 _lifetime_probe: None,
             })
         })
@@ -1035,6 +1248,7 @@ mod tests {
                 rgb: image::RgbImage::from_pixel(8, 8, image::Rgb([index as u8, 0, 0])),
                 draw_width_pt: 100.0,
                 draw_height_pt: 100.0,
+                text: None,
                 _lifetime_probe: Some(probe),
             })
         })

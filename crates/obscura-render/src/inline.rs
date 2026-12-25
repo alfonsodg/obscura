@@ -1095,6 +1095,76 @@ pub struct TextEngine {
     shape_template_hits: usize,
     items: Vec<InlineItem>,
     replaced: Vec<ReplacedItem>,
+    /// When set, painting appends the text it draws so PDF export can add an
+    /// invisible text layer. `None` costs one branch per painted line.
+    text_sink: Option<Vec<PaintedTextRun>>,
+}
+
+/// One painted piece of text in the coordinates of the painted surface, in CSS
+/// pixels: `x` is the left edge, `baseline_y` the alphabetic baseline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintedTextRun {
+    pub text: String,
+    pub x: f32,
+    pub baseline_y: f32,
+    pub width: f32,
+    pub font_size: f32,
+}
+
+/// Bound on the runs one capture records, so hostile pages cannot grow it.
+pub const MAX_PAINTED_TEXT_RUNS: usize = 50_000;
+
+impl TextEngine {
+    pub(crate) fn begin_text_capture(&mut self) {
+        self.text_sink = Some(Vec::new());
+    }
+
+    pub(crate) fn finish_text_capture(&mut self) -> Vec<PaintedTextRun> {
+        self.text_sink.take().unwrap_or_default()
+    }
+}
+
+fn push_text_run(sink: &mut Option<Vec<PaintedTextRun>>, run: PaintedTextRun) {
+    if let Some(sink) = sink.as_mut() {
+        if sink.len() < MAX_PAINTED_TEXT_RUNS
+            && run.width.is_finite()
+            && run.width > 0.0
+            && !run.text.trim().is_empty()
+        {
+            sink.push(run);
+        }
+    }
+}
+
+/// Glyphs of one visual line that share a relative offset, accumulated while
+/// painting so they can be reported as a single text run.
+struct RunAccumulator {
+    start: usize,
+    end: usize,
+    x0: f32,
+    x1: f32,
+    baseline_y: f32,
+    font_size: f32,
+    relative_y: f32,
+}
+
+impl RunAccumulator {
+    fn finish(self, line_text: &str, sink: &mut Option<Vec<PaintedTextRun>>) {
+        let Some(text) = line_text.get(self.start..self.end) else {
+            return;
+        };
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        push_text_run(
+            sink,
+            PaintedTextRun {
+                text: text.trim_end().to_owned(),
+                x: self.x0,
+                baseline_y: self.baseline_y,
+                width: self.x1 - self.x0,
+                font_size: self.font_size,
+            },
+        );
+    }
 }
 
 // Repeated labels, table cells, and list/card rows are common, and building
@@ -1551,6 +1621,7 @@ impl TextEngine {
             shape_template_hits: 0,
             items: Vec::new(),
             replaced: Vec::new(),
+            text_sink: None,
         }
     }
 
@@ -1720,10 +1791,32 @@ impl TextEngine {
             font_system,
             swash,
             variable_swash,
+            text_sink,
             ..
         } = self;
 
         for run in buffer.layout_runs() {
+            if text_sink.is_some() && color[3] != 0 {
+                let left = if align_right { x - run.line_w } else { x };
+                let visible = clip.map_or(true, |c| {
+                    left + run.line_w >= c.x
+                        && left <= c.x + c.width
+                        && y + run.line_y >= c.y
+                        && y + run.line_y <= c.y + c.height
+                });
+                if visible {
+                    push_text_run(
+                        text_sink,
+                        PaintedTextRun {
+                            text: run.text.chars().filter(|c| !c.is_control()).collect::<String>().trim_end().to_owned(),
+                            x: left,
+                            baseline_y: y + run.line_y,
+                            width: run.line_w,
+                            font_size,
+                        },
+                    );
+                }
+            }
             let ox = (if align_right { x - run.line_w } else { x }) * raster_scale;
             for glyph in run.glyphs {
                 let physical = glyph.physical((0.0, 0.0), raster_scale);
@@ -4205,6 +4298,7 @@ impl TextEngine {
             swash,
             variable_swash,
             items,
+            text_sink,
             ..
         } = self;
         let Some(item) = items.get_mut(idx) else {
@@ -4369,6 +4463,7 @@ impl TextEngine {
             let (line_start, line_source_end) = visual_line_source_bounds(item, &run, line_source_start);
             let inline_alignment =
                 line_edge_alignment_shift(item, line_start, line_source_end);
+            let mut accumulator: Option<RunAccumulator> = None;
             for glyph in run.glyphs {
                 if item.marker.is_some_and(|marker| {
                     marker.line_index == line_index
@@ -4389,6 +4484,37 @@ impl TextEngine {
                         line_start,
                         line_source_end,
                     );
+                if text_sink.is_some() && glyph.start < glyph.end {
+                    let x = item.origin.0 + offset.0 + glyph.x + line_offset + relative.0;
+                    let baseline_y = item.origin.1 + offset.1 + run.line_y + relative.1;
+                    let inside_clip = clip.map_or(true, |c| {
+                        x >= c.x && x <= c.x + c.width && baseline_y >= c.y && baseline_y <= c.y + c.height
+                    });
+                    if inside_clip {
+                        match accumulator.as_mut() {
+                            Some(acc) if acc.relative_y == relative.1 => {
+                                acc.start = acc.start.min(glyph.start);
+                                acc.end = acc.end.max(glyph.end);
+                                acc.x0 = acc.x0.min(x);
+                                acc.x1 = acc.x1.max(x + glyph.w);
+                            }
+                            _ => {
+                                if let Some(done) = accumulator.take() {
+                                    done.finish(run.text, text_sink);
+                                }
+                                accumulator = Some(RunAccumulator {
+                                    start: glyph.start,
+                                    end: glyph.end,
+                                    x0: x,
+                                    x1: x + glyph.w,
+                                    baseline_y,
+                                    font_size: glyph.font_size,
+                                    relative_y: relative.1,
+                                });
+                            }
+                        }
+                    }
+                }
                 let physical = glyph.physical((line_offset + relative.0, relative.1), raster_scale);
                 let glyph_color = glyph.color_opt.unwrap_or(default);
                 let fill_index = metadata_fill(glyph.metadata);
@@ -4434,6 +4560,9 @@ impl TextEngine {
                         (r, g, b)
                     },
                 );
+            }
+            if let Some(done) = accumulator.take() {
+                done.finish(run.text, text_sink);
             }
         }
 
