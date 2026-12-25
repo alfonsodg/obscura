@@ -301,6 +301,7 @@ pub struct Page {
     screen_size_override: Option<(f32, f32)>,
     screen_metrics_emulated: bool,
     locale_override: Option<String>,
+    timezone_override: Option<String>,
     /// Metrics captured when CDP device emulation is first enabled. Chromium
     /// keeps this baseline across subsequent override calls and restores it
     /// only when the override is cleared.
@@ -1525,6 +1526,7 @@ impl Page {
             screen_size_override: phone.then_some((412.0, 915.0)),
             screen_metrics_emulated: phone,
             locale_override: None,
+            timezone_override: None,
             device_metrics_baseline: None,
             device: obscura_js::ops::DevicePreferences {
                 points: u8::from(phone), ..Default::default()
@@ -2151,6 +2153,20 @@ impl Page {
         }
     }
 
+    /// Set (`Some`) or clear (`None`) the IANA time zone for this page. The
+    /// zone is validated before it is stored and re-applied to every new realm.
+    pub fn set_timezone_override(&mut self, zone: Option<String>) -> Result<(), String> {
+        let zone = zone.filter(|zone| !zone.is_empty());
+        if let Some(js) = &mut self.js {
+            js.set_timezone(zone.as_deref())?;
+        } else if let Some(zone) = &zone {
+            self.resume_js();
+            self.js.as_mut().ok_or("JavaScript runtime unavailable")?.set_timezone(Some(zone))?;
+        }
+        self.timezone_override = zone;
+        Ok(())
+    }
+
     pub fn set_locale_override(&mut self, locale: Option<String>) {
         self.locale_override = locale.filter(|locale| !locale.is_empty());
         if let Some(js) = &mut self.js {
@@ -2519,6 +2535,9 @@ impl Page {
         }
         if let Some(locale) = &self.locale_override {
             rt.set_locale(locale);
+        }
+        if let Some(zone) = &self.timezone_override {
+            let _ = rt.set_timezone(Some(zone));
         }
         if let Some((lat, lon)) = env_geolocation() {
             rt.set_geolocation(lat, lon);
@@ -6303,6 +6322,11 @@ impl Page {
             self.js.as_ref()?.get_network_response_body_raw(request_id)?
         };
         Some(StoredResponseBody { body, base64_encoded })
+    }
+
+    /// Body of a request this page sent from script, for Network.getRequestPostData.
+    pub fn get_request_post_data(&self, request_id: &str) -> Option<Vec<u8>> {
+        self.js.as_ref()?.get_request_post_data(request_id)
     }
 
     pub fn get_response_body_for_cdp(&self, request_id: &str) -> Option<StoredNetworkResponseBody> {

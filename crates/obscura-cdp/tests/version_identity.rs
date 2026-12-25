@@ -45,6 +45,7 @@ async fn browser_version_matches_the_configured_page_identity() {
         assert_eq!(version["result"]["userAgent"], ua);
         assert_eq!(version["result"]["product"], "Chrome/149.0.0.0");
 
+        ws.send(Message::Text(json!({"id":100,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}).to_string().into())).await.unwrap();
         ws.send(Message::Text(json!({"id":2,"method":"Target.createTarget","params":{"url":"about:blank"}}).to_string().into())).await.unwrap();
         let target = response_for(&mut ws, 2).await["result"]["targetId"].as_str().unwrap().to_string();
         ws.send(Message::Text(json!({"id":3,"sessionId":format!("{target}-session"),"method":"Runtime.evaluate","params":{"expression":"navigator.userAgent","returnByValue":true}}).to_string().into())).await.unwrap();

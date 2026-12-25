@@ -1732,6 +1732,11 @@ impl ObscuraJsRuntime {
             .map(CachedNetworkResponseBody::decoded)
     }
 
+    /// Body of a script-initiated request (fetch, XHR), if it was retained.
+    pub fn get_request_post_data(&self, request_id: &str) -> Option<Vec<u8>> {
+        self.state.borrow().request_post_data.get(request_id).cloned()
+    }
+
     pub fn get_network_response_body_raw(&self, request_id: &str) -> Option<(Vec<u8>, bool)> {
         self.state.borrow().network_response_bodies.get(request_id)?.raw_bytes()
     }
@@ -1805,6 +1810,17 @@ impl ObscuraJsRuntime {
             "<set-ua>",
             format!("globalThis.__obscura_ua = {};", js_string_literal(ua)),
         );
+    }
+
+    /// Apply or clear (`None`) the per-realm time zone override. Fails with the
+    /// message `Emulation.setTimezoneOverride` reports for an unknown IANA id.
+    pub fn set_timezone(&mut self, zone: Option<&str>) -> Result<(), String> {
+        let argument = zone.map(js_string_literal).unwrap_or_else(|| "null".to_string());
+        let result = self.evaluate(&format!("globalThis.__obscura_set_timezone({argument})"))?;
+        match result.as_str() {
+            Some(message) => Err(message.to_string()),
+            None => Ok(()),
+        }
     }
 
     pub fn set_locale(&mut self, locale: &str) {

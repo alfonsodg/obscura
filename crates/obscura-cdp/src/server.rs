@@ -2788,8 +2788,7 @@ fn fast_path_response(
         "Performance.enable" | "Log.enable" | "Security.enable" |
         "CSS.enable" | "Accessibility.enable" | "ServiceWorker.enable" |
         "Inspector.enable" | "Debugger.enable" | "Profiler.enable" |
-        "HeapProfiler.enable" | "Overlay.enable" | "Storage.enable" |
-        "Target.setAutoAttach" => {
+        "HeapProfiler.enable" | "Overlay.enable" | "Storage.enable" => {
             Some(json!({}))
         }
         "Browser.getVersion" => {
@@ -3687,6 +3686,7 @@ mod tests {
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();
+        ws.send(Message::Text(json!({"id":100,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}).to_string().into())).await.unwrap();
         ws.send(Message::Text(json!({"id":1,"method":"Target.createTarget","params":{"url":"about:blank"}}).to_string().into())).await.unwrap();
         let mut session = None;
         loop {
@@ -3745,6 +3745,7 @@ mod tests {
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();
+        ws.send(Message::Text(json!({"id":100,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}).to_string().into())).await.unwrap();
         ws.send(Message::Text(json!({"id":1,"method":"Target.createTarget",
             "params":{"url":"about:blank"}}).to_string().into())).await.unwrap();
         let target_id = loop {
@@ -3811,6 +3812,7 @@ mod tests {
         });
         for _ in 0..8 {
             let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
+            ws.send(Message::Text(json!({"id":100,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}).to_string().into())).await.unwrap();
             ws.send(Message::Text(json!({"id":1,"method":"Target.createTarget",
                 "params":{"url":"about:blank"}}).to_string().into())).await.unwrap();
             let target_id = loop {
@@ -3886,6 +3888,7 @@ mod tests {
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();
+        ws.send(Message::Text(json!({"id":100,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}).to_string().into())).await.unwrap();
         ws.send(Message::Text(json!({"id":1,"method":"Target.createTarget","params":{"url":"about:blank"}}).to_string().into())).await.unwrap();
         let mut session = None;
         loop {
@@ -4009,6 +4012,11 @@ mod tests {
                         }))
                         .unwrap();
                 };
+                send(json!({
+                    "id": 100,
+                    "method": "Target.setAutoAttach",
+                    "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true},
+                }));
                 send(json!({
                     "id": 1,
                     "method": "Target.createTarget",
@@ -4146,6 +4154,11 @@ mod tests {
                         }))
                         .unwrap();
                 };
+                send(json!({
+                    "id": 100,
+                    "method": "Target.setAutoAttach",
+                    "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true},
+                }));
                 send(json!({
                     "id": 1,
                     "method": "Target.createTarget",
@@ -4455,6 +4468,7 @@ mod tests {
                     text: value.to_string(), reply_tx: reply_tx.clone(),
                 })).unwrap();
             };
+            send(json!({"id": 100, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}}));
             send(json!({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank"}}));
             let mut session = None;
             loop {
@@ -4550,6 +4564,7 @@ mod tests {
                     text: value.to_string(), reply_tx: reply_tx.clone(),
                 })).unwrap();
             };
+            send(json!({"id": 100, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}}));
             send(json!({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank"}}));
             let mut session = None;
             loop {
@@ -4642,6 +4657,7 @@ mod tests {
                     text: value.to_string(), reply_tx: reply_tx.clone(),
                 })).unwrap();
             };
+            send(json!({"id": 100, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}}));
             send(json!({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank"}}));
             let mut session = None;
             loop {
@@ -4736,6 +4752,7 @@ mod tests {
             };
             let mut sessions = Vec::new();
             for index in 0..2 {
+                send(json!({"id": 100, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}}));
                 send(json!({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank"}}));
                 loop {
                     let value: Value = serde_json::from_str(&reply_rx.recv().await.unwrap()).unwrap();

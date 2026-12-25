@@ -76,6 +76,27 @@ Register `cdp_my_domain` in the `integration_tests!` list in
 cargo nextest run --release --features render -p obscura-cdp --test integration -E 'test(cdp_my_domain::)'
 ```
 
+## CDP method status
+
+Every method falls into one of three states. A method that does nothing is
+listed here as an accepted no-op, so a client can tell which calls are real.
+Methods missing from this page either do real work in
+`crates/obscura-cdp/src/domains/` or are answered with an "Unknown ... method"
+error.
+
+| Method | Status | Notes |
+|---|---|---|
+| `Emulation.setTimezoneOverride` | implemented | Per target. Applies to `Date` and `Intl.DateTimeFormat` in that page and survives navigation. An empty `timezoneId` clears it. An unknown IANA id returns an error. Pages without an override keep the process zone (`OBSCURA_TIMEZONE` / `TZ`, default `Europe/Berlin`). Iframes and workers of the page keep the process zone. |
+| `Emulation.setLocaleOverride`, `setUserAgentOverride`, `setDeviceMetricsOverride`, `clearDeviceMetricsOverride`, `setEmulatedMedia`, `setDefaultBackgroundColorOverride`, `setTouchEmulationEnabled` | implemented | |
+| Other `Emulation.*` methods | accepted no-op | The Emulation handler replies `{}` to any method it does not know. This includes `setFocusEmulationEnabled`, `setScrollbarsHidden`, `setGeolocationOverride` and `setCPUThrottlingRate`. |
+| `Target.setAutoAttach` | implemented | Browser level (no session, or the session from `Target.attachToBrowserTarget`): `Target.createTarget` attaches a session and emits `Target.attachedToTarget` only while a subscription matches `page`. Existing pages are attached when the subscription starts. `filter` is honored. Without a subscription `createTarget` attaches nothing; use `Target.attachToTarget`. A call on a page session is an accepted no-op, because Obscura has no child targets. |
+| `Network.getRequestPostData` | implemented | Returns the body of requests sent from page script (`fetch`, XHR), with `base64Encoded: true` for non UTF-8 bodies. `requestWillBeSent` carries `hasPostData` and, for UTF-8 bodies, `postData`. Limits: the body is kept in the page's runtime, so it is gone after a navigation, and it is bounded by `OBSCURA_NETWORK_BODY_BUFFER_ENTRIES` and `OBSCURA_NETWORK_BODY_BUFFER_BYTES`. Form posts and navigation requests are not recorded and return an error. |
+| `Network.setBypassServiceWorker` | accepted no-op | Obscura has no service workers, so there is nothing to bypass. Playwright sends it before `setStorageState`. |
+| `Network.setCacheDisabled` | accepted no-op | Obscura keeps no HTTP cache that a client can turn off. |
+| `Network.setRequestInterception` | accepted no-op | Deprecated in Chrome. Use `Fetch.enable`. |
+| `Network.setBlockedURLs`, `getCookies`, `setCookie`, `getResponseBody` and the other `Network.*` handlers | implemented | |
+| `ServiceWorker.enable`, `Inspector.enable`, `Debugger.enable`, `Profiler.enable`, `HeapProfiler.enable`, `Overlay.enable`, `CSS.enable`, `Accessibility.enable`, `Security.enable`, `Log.enable`, `Performance.enable`, `Storage.enable` | accepted no-op | Fast path in `fast_path_response` in `server.rs`. No events are produced. |
+
 ## Adding a Web API
 
 `crypto.subtle.digest` is already implemented. The excerpts below show the
