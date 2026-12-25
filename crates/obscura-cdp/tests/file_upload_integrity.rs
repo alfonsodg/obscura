@@ -44,6 +44,7 @@ async fn remote_documents_have_their_actual_frame_identity_and_dom() {
                 }
             }
         };
+        call(&mut ws, 100, "Target.setAutoAttach", json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}), None).await;
         let created = call(&mut ws, 1, "Target.createTarget", json!({"url":"about:blank"}), None).await;
         let session = format!("{}-session", created["result"]["targetId"].as_str().unwrap());
         let sid = Some(session.as_str());
@@ -121,6 +122,7 @@ async fn file_uploads_validate_before_reading_and_preserve_frame_identity() {
                 }
             }
         };
+        call(&mut ws, 100, "Target.setAutoAttach", json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}), None).await;
         let created = call(&mut ws, 1, "Target.createTarget", json!({"url":"about:blank"}), None).await;
         let target = created["result"]["targetId"].as_str().expect("target id");
         let session = format!("{target}-session");

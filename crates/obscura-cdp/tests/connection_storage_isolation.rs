@@ -37,6 +37,7 @@ async fn evaluate(ws: &mut Ws, session: &str, expression: &str) -> Value {
 }
 
 async fn page(ws: &mut Ws, url: &str) -> String {
+    call(ws, "Target.setAutoAttach", json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}), None).await;
     let created = call(ws, "Target.createTarget", json!({"url":"about:blank"}), None).await;
     let session = format!("{}-session", created["targetId"].as_str().unwrap());
     call(ws, "Page.navigate", json!({"url":url, "waitUntil":"load"}), Some(&session)).await;
