@@ -8753,6 +8753,63 @@ function _uaBrands() {
 let _touchPoints = 0;
 let _touchInstalled = false;
 let _contacts = null;
+// Service workers are not executed. register() still hands back a
+// ServiceWorkerRegistration whose workers never leave the idle state, so page
+// code that reads scope, calls update() or unregister(), or lists
+// registrations keeps working instead of throwing on an undefined result.
+// navigator.serviceWorker.ready stays pending because nothing activates.
+const _swRegistrations = new Map();
+class ServiceWorkerRegistration {
+  constructor(scope, scriptURL, updateViaCache) {
+    Object.defineProperty(this, '_swKey', { value: scope });
+    Object.defineProperty(this, 'scope', { value: scope, enumerable: true });
+    this.installing = null; this.waiting = null; this.active = null;
+    this.updateViaCache = updateViaCache;
+    this.navigationPreload = { enable(){return Promise.resolve();}, disable(){return Promise.resolve();}, setHeaderValue(){return Promise.resolve();}, getState(){return Promise.resolve({enabled:false,headerValue:'true'});} };
+    this.onupdatefound = null;
+  }
+  update() { return Promise.resolve(this); }
+  unregister() { return Promise.resolve(_swRegistrations.get(this._swKey) === this && _swRegistrations.delete(this._swKey)); }
+  getNotifications() { return Promise.resolve([]); }
+  showNotification() { return Promise.resolve(); }
+  addEventListener() {} removeEventListener() {}
+  dispatchEvent(event) { _demoteAuthorEvent(event); return true; }
+}
+function _swRegister(scriptURL, options) {
+  let script, scope;
+  try {
+    const base = location.href;
+    script = new URL(String(scriptURL), base);
+    scope = new URL(options && options.scope != null ? String(options.scope) : './', options && options.scope != null ? base : script.href);
+  } catch (e) {
+    return Promise.reject(new TypeError("Failed to register a ServiceWorker: the script or scope URL is invalid."));
+  }
+  if (script.origin !== location.origin || scope.origin !== location.origin) {
+    return Promise.reject(new DOMException("Failed to register a ServiceWorker: the script and scope must be same-origin with the document.", "SecurityError"));
+  }
+  scope.hash = '';
+  const key = scope.href;
+  let reg = _swRegistrations.get(key);
+  if (!reg) {
+    reg = new ServiceWorkerRegistration(key, script.href, (options && options.updateViaCache) || 'imports');
+    _swRegistrations.set(key, reg);
+  }
+  return Promise.resolve(reg);
+}
+function _swGetRegistration(clientURL) {
+  let url;
+  try { url = new URL(clientURL === undefined ? location.href : String(clientURL), location.href); }
+  catch (e) { return Promise.reject(new TypeError("Failed to get a ServiceWorkerRegistration: invalid client URL.")); }
+  if (url.origin !== location.origin) return Promise.resolve(undefined);
+  let best;
+  for (const [scope, reg] of _swRegistrations) {
+    if (url.href.startsWith(scope) && (!best || scope.length > best.scope.length)) best = reg;
+  }
+  return Promise.resolve(best);
+}
+globalThis.ServiceWorkerRegistration = ServiceWorkerRegistration;
+_markNative(ServiceWorkerRegistration);
+
 globalThis.navigator = {
   onLine: true, cookieEnabled: true,
   get maxTouchPoints() { return _touchPoints; },
@@ -8784,7 +8841,7 @@ globalThis.navigator = {
     },
     toJSON() { return {brands:this.brands,mobile:this.mobile,platform:this.platform}; },
   },
-  serviceWorker: { ready: new Promise(() => {}), register(){return Promise.resolve();}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
+  serviceWorker: { ready: new Promise(() => {}), register: _swRegister, getRegistration: _swGetRegistration, getRegistrations(){return Promise.resolve([..._swRegistrations.values()]);}, startMessages(){}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
   mediaDevices: {
     enumerateDevices() {
       return Promise.resolve([
