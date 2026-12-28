@@ -656,6 +656,7 @@ pub async fn handle(
                 "(function() {{\
                     var el = globalThis._wrap && globalThis._wrap({0});\
                     if (!el || typeof el.getBoundingClientRect !== 'function') return null;\
+                    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return null;\
                     var r = el.getBoundingClientRect();\
                     return [r.left, r.top, r.right, r.top, r.right, r.bottom, r.left, r.bottom,\
                             r.width, r.height];\
@@ -695,6 +696,7 @@ pub async fn handle(
                 "(function() {{\
                     var el = globalThis._wrap && globalThis._wrap({0});\
                     if (!el || typeof el.getBoundingClientRect !== 'function') return null;\
+                    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return null;\
                     var r = el.getBoundingClientRect();\
                     return [r.left, r.top, r.right, r.top, r.right, r.bottom, r.left, r.bottom];\
                 }})()",
