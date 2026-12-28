@@ -1049,6 +1049,46 @@ mod tests {
         );
     }
 
+    // #55: an element with no layout box (display:none) is a protocol error in
+    // Chrome, while a laid-out element of zero size still reports its model.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(feature = "render")]
+    async fn box_model_errors_for_display_none_but_not_for_an_empty_block() {
+        let mut ctx = CdpContext::new();
+        let page_id = ctx.create_page();
+        let session = Some(format!("{page_id}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page_id.clone());
+
+        crate::domains::page::handle(
+            "navigate",
+            &json!({ "url": "data:text/html,<div id=h style='display:none'>x</div><div id=e></div>", "waitUntil": "load" }),
+            &mut ctx,
+            &session,
+        )
+        .await
+        .expect("navigate should succeed");
+
+        for (selector, quads_method) in [("#h", "getContentQuads"), ("#h", "getBoxModel")] {
+            let qs = handle("querySelector", &json!({ "selector": selector }), &mut ctx, &session)
+                .await
+                .expect("querySelector should succeed");
+            let nid = qs["nodeId"].as_u64().expect("nodeId");
+            let err = handle(quads_method, &json!({ "nodeId": nid }), &mut ctx, &session)
+                .await
+                .expect_err("a display:none element has no box");
+            assert!(err.contains("Could not compute"), "{quads_method}: {err}");
+        }
+
+        let qs = handle("querySelector", &json!({ "selector": "#e" }), &mut ctx, &session)
+            .await
+            .expect("querySelector should succeed");
+        let nid = qs["nodeId"].as_u64().expect("nodeId");
+        let model = handle("getBoxModel", &json!({ "nodeId": nid }), &mut ctx, &session)
+            .await
+            .expect("an empty laid-out block still has a box model");
+        assert_eq!(model["model"]["height"].as_f64(), Some(0.0));
+    }
+
     #[tokio::test]
     async fn dom_focus_sets_active_element() {
         // CDP clients (browser-use) focus an input via DOM.focus before typing;
