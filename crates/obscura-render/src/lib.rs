@@ -27,6 +27,8 @@ pub use border::{
 
 mod collapsed;
 #[cfg(feature = "paint")]
+mod line_baseline;
+#[cfg(feature = "paint")]
 mod table_layers;
 pub mod dom;
 pub use dom::{
@@ -297,8 +299,6 @@ pub mod inline {
     /// The bundled faces' x-height fraction of the em; keeps `ex` lengths
     /// and `middle` on the same fraction the paint build uses.
     const STUB_X_HEIGHT_EM: f32 = 0.528_320_3;
-    const SUB_OFFSET_EM: f32 = 0.25;
-    const SUPER_OFFSET_EM: f32 = 0.375;
 
     /// Stub of the paint build's `vertical_align_shift`: same CSS semantics,
     /// with the fixed-ratio font box standing in for face metrics.
@@ -313,8 +313,8 @@ pub mod inline {
             crate::VerticalAlign::Baseline
             | crate::VerticalAlign::Top
             | crate::VerticalAlign::Bottom => None,
-            crate::VerticalAlign::Sub => Some(-SUB_OFFSET_EM * parent_font_size),
-            crate::VerticalAlign::Super => Some(SUPER_OFFSET_EM * parent_font_size),
+            crate::VerticalAlign::Sub => Some(-((parent_font_size / 5.0 + 1.0) * 64.0).floor() / 64.0),
+            crate::VerticalAlign::Super => Some(((parent_font_size / 3.0 + 1.0) * 64.0).floor() / 64.0),
             crate::VerticalAlign::Middle => {
                 Some((parent_font_size * STUB_X_HEIGHT_EM - box_height) / 2.0)
             }
@@ -2129,6 +2129,19 @@ impl VerticalAlign {
     /// into a shaped buffer or flatten into the surrounding run.
     pub(crate) fn is_baseline_shift(self) -> bool {
         matches!(self, VerticalAlign::Sub | VerticalAlign::Super | VerticalAlign::Length(_))
+    }
+
+    /// Whether the value places the box against the parent's baseline or font
+    /// box instead of leaving it on the shared baseline: the baseline shifts
+    /// plus `middle`, `text-top` and `text-bottom`. A line holding such a box
+    /// is placed with baseline alignment.
+    #[cfg_attr(not(feature = "paint"), allow(dead_code))]
+    pub(crate) fn requires_shift(self) -> bool {
+        self.is_baseline_shift()
+            || matches!(
+                self,
+                VerticalAlign::Middle | VerticalAlign::TextTop | VerticalAlign::TextBottom
+            )
     }
 }
 

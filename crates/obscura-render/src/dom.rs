@@ -15166,6 +15166,7 @@ fn build(
         );
     }
 
+    let mut promoted_inline_row = false;
     if stacks_children_vertically
         && has_inline_ish_content
         && !native_float_band
@@ -15194,6 +15195,7 @@ fn build(
             };
         }
         taffy_style.align_items = Some(taffy::AlignItems::FLEX_START);
+        promoted_inline_row = true;
     }
 
     // An inline-block is a flow-root inside. With only block-level in-flow
@@ -15291,6 +15293,39 @@ fn build(
             child_ids.append(&mut after);
         }
     }
+
+    // The row stand-in for an inline formatting context places its line
+    // against the baseline when the default line model cannot.
+    #[cfg(feature = "paint")]
+    if !native_float_band
+        && !has_float_child
+        && taffy_style.display == taffy::style::Display::Flex
+        && taffy_style.flex_direction == taffy::FlexDirection::Row
+        && (promoted_inline_row
+            || (style.display == crate::Display::Inline && !style.is_replaced_box))
+    {
+        let has_text = child_ids
+            .iter()
+            .any(|child| words.get(child).is_some_and(|(_, word)| !word.trim().is_empty()));
+        if crate::line_baseline::align_line(
+            &crate::line_baseline::Line {
+                tree,
+                parent: style,
+                styles,
+                id_map,
+                words,
+                whole: &ifc_items.whole,
+                engine,
+                has_text,
+            },
+            taffy_tree,
+            &mut child_ids,
+        ) {
+            taffy_style.align_items = Some(taffy::AlignItems::BASELINE);
+        }
+    }
+    #[cfg(not(feature = "paint"))]
+    let _ = promoted_inline_row;
 
     if style.internal_flex_container
         && taffy_style.display == taffy::style::Display::Flex
@@ -15892,7 +15927,26 @@ fn build_mixed_block(
                 }
                 let mut run_style = run_wrapper_style(style, has_text_strut);
                 #[cfg(feature = "paint")]
-                if has_text_strut || !tree.is_quirks() {
+                let baseline_line = crate::line_baseline::align_line(
+                    &crate::line_baseline::Line {
+                        tree,
+                        parent: style,
+                        styles,
+                        id_map,
+                        words,
+                        whole: &ifc_items.whole,
+                        engine,
+                        has_text: has_text_strut,
+                    },
+                    taffy_tree,
+                    &mut atoms,
+                );
+                #[cfg(feature = "paint")]
+                if baseline_line {
+                    run_style.align_items = Some(taffy::AlignItems::BASELINE);
+                }
+                #[cfg(feature = "paint")]
+                if !baseline_line && (has_text_strut || !tree.is_quirks()) {
                     if has_text_strut
                         && !tree.is_quirks()
                         && !join_before
@@ -16215,7 +16269,7 @@ fn run_leaf_style() -> taffy::Style {
 }
 
 #[cfg(feature = "paint")]
-fn inline_strut(parent: &crate::LayoutStyle, engine: &crate::inline::TextEngine) -> (f32, f32) {
+pub(crate) fn inline_strut(parent: &crate::LayoutStyle, engine: &crate::inline::TextEngine) -> (f32, f32) {
     let (ascent, descent) = engine.inline_font_box_metrics(parent);
     let line = engine.selected_line_height(parent);
     (ascent + ((line - ascent - descent) / 2.0).floor(), line)
