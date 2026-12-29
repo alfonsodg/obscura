@@ -191,3 +191,67 @@ fn vertical_align_parses_keywords_lengths_and_rejects_invalid_values() {
         );
     }
 }
+
+/// The HTML UA sheet gives `sub` and `sup` their baseline shifts (#56):
+/// their text moves like an authored `vertical-align` against the plain
+/// neighbor word.
+#[test]
+fn ua_sub_and_sup_shift_their_text() {
+    for (tag, align, expected) in [("sup", VerticalAlign::Super, 7.5), ("sub", VerticalAlign::Sub, -5.0)] {
+        let tree = parse_html(&format!(
+            r#"<!doctype html><style>
+                html,body{{margin:0}}
+                .line{{font:20px/23px monospace}}
+            </style>
+            <div class="line" id="row">x<{tag} id="shifted">y</{tag}></div>"#
+        ));
+        let laid = layout_dom(&tree, (800.0, 300.0));
+        let row = tree.get_element_by_id("row").unwrap();
+        let shifted = tree.get_element_by_id("shifted").unwrap();
+        assert_eq!(laid.styles[&shifted].vertical_align, Some(align), "{tag}");
+        let word_y = |node| laid.text_runs.get(&node).expect("per-word text runs")[0].0.y;
+        let raise = word_y(tree.children(row)[0]) - word_y(tree.children(shifted)[0]);
+        assert!((raise - expected).abs() <= 0.5, "{tag}: expected {expected}, got {raise}");
+    }
+}
+
+/// A `sup`/`sub` whose own strut fits inside the paragraph's (the common
+/// `sup { line-height: 1 }` reset) keeps the paragraph on the shaped-run
+/// path: the box is folded and moved by its shift, and the line keeps its
+/// height (Chromium: 25.594px with and without the shift).
+#[test]
+fn fitting_sup_and_sub_fold_and_move_by_their_shift() {
+    let html = |align: &str| {
+        format!(
+            r#"<!doctype html><style>
+                html,body{{margin:0}}
+                p{{margin:0;font:16px/1.6 Arial;width:300px}}
+                sup,sub{{line-height:1;{align}}}
+            </style>
+            <p id="p">Text<sup id="s">[1]</sup> more</p>
+            <p id="q">Text<sub id="b">2</sub> more</p>"#
+        )
+    };
+    let measure = |align: &str| {
+        let tree = parse_html(&html(align));
+        let laid = layout_dom(&tree, (800.0, 300.0));
+        let element = |id: &str| tree.get_element_by_id(id).unwrap();
+        let fragment = |id: &str| {
+            laid.inline_fragments
+                .get(&element(id))
+                .and_then(|fragments| fragments.first().copied())
+                .expect("the shifted box is folded into the paragraph's shaped run")
+        };
+        (
+            laid.rects[&element("q")].y,
+            fragment("s").y - laid.rects[&element("p")].y,
+            fragment("b").y - laid.rects[&element("q")].y,
+        )
+    };
+    let (plain_q, plain_sup, plain_sub) = measure("vertical-align:baseline");
+    let (q, sup, sub) = measure("");
+    assert_eq!(q, plain_q, "the shifted boxes do not grow the first line");
+    // 0.375em and 0.25em of the paragraph's 16px font.
+    assert_close(plain_sup - sup, 6.0, "sup raise");
+    assert_close(sub - plain_sub, 4.0, "sub lower");
+}
