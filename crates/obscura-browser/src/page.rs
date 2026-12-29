@@ -7624,6 +7624,38 @@ mod tests {
         assert_form_navigation_preserves_owning_document_metadata(false, true, false).await;
     }
 
+    /// The outer deadline and the script-phase deadline used to be computed a
+    /// few hundred microseconds apart, so about one navigation in eight saw the
+    /// outer timer fire before the parser-blocking wait ended and failed with
+    /// no usable document (#57). Repeat it enough to make that certain.
+    #[tokio::test(flavor = "current_thread")]
+    async fn parser_blocking_script_at_deadline_always_returns_document() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let context = Arc::new(BrowserContext::with_storage_and_network("deadline-race".into(), None, false, None, None, true));
+        for round in 0..80 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/doc", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                socket.read(&mut request).await.unwrap();
+                let html = "<input id=target><script src=/hang></script>";
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+                let (hanging, _) = listener.accept().await.unwrap();
+                std::future::pending::<()>().await;
+                drop(hanging);
+            });
+            let mut page = Page::new("deadline-race".into(), context.clone());
+            page.set_navigation_timeout(std::time::Duration::from_millis(150));
+            let result = page.navigate(&url).await;
+            server.abort();
+            let _ = server.await;
+            assert!(result.is_ok(), "round {round}: {result:?}");
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn form_navigation_interception_preserves_empty_post() {
         assert_form_navigation_preserves_owning_document_metadata(false, true, true).await;
