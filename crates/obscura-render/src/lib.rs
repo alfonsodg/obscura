@@ -2130,6 +2130,19 @@ impl VerticalAlign {
     pub(crate) fn is_baseline_shift(self) -> bool {
         matches!(self, VerticalAlign::Sub | VerticalAlign::Super | VerticalAlign::Length(_))
     }
+
+    /// Whether the value places the box against the parent's baseline or font
+    /// box instead of leaving it on the shared baseline: the baseline shifts
+    /// plus `middle`, `text-top` and `text-bottom`. A line holding such a box
+    /// is placed with baseline alignment.
+    #[cfg_attr(not(feature = "paint"), allow(dead_code))]
+    pub(crate) fn requires_shift(self) -> bool {
+        self.is_baseline_shift()
+            || matches!(
+                self,
+                VerticalAlign::Middle | VerticalAlign::TextTop | VerticalAlign::TextBottom
+            )
+    }
 }
 
 /// `clear`: which floated side(s) an element moves below. Ends the float
