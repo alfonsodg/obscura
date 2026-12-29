@@ -4124,8 +4124,13 @@ impl Page {
         self.load_event_dispatched = false;
         let timeout = self.navigation_timeout();
         let progress = DocumentProgress::default();
-        let outcome = tokio::time::timeout(timeout,
-            self.navigate_with_wait_post_inner(url, wait, method, body, content_type, referrer, initiator, &progress)).await;
+        // One absolute deadline for the outer timer and the script phase. Two
+        // instants taken a few hundred microseconds apart could land in
+        // different timer ticks, and the outer one then cancelled a document
+        // that was about to be returned as usable (#57).
+        let deadline = tokio::time::Instant::now() + timeout;
+        let outcome = tokio::time::timeout_at(deadline,
+            self.navigate_with_wait_post_inner(url, wait, method, body, content_type, referrer, initiator, &progress, deadline)).await;
         let expired = outcome.is_err();
         let mut result = match outcome {
             Ok(result) => result,
@@ -4585,6 +4590,7 @@ impl Page {
         initial_referrer: &str,
         initial_initiator: Option<&Url>,
         progress: &DocumentProgress,
+        deadline: tokio::time::Instant,
     ) -> Result<(), PageError> {
         self.sync_history_updates();
         // file:// is a local file read. Every client route (CLI, CDP's
@@ -4597,7 +4603,6 @@ impl Page {
                 "file:// navigation is disabled for this browser context: {url_str}"
             )));
         }
-        let deadline = tokio::time::Instant::now() + self.navigation_timeout();
         self.network_events.clear();
         let mut current_url = url_str.to_string();
         let mut current_method = method.to_string();
