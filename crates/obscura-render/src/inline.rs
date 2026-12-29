@@ -800,6 +800,28 @@ const X_HEIGHT_EM: f32 = 0.528_320_3;
 pub(crate) const SUB_OFFSET_EM: f32 = 0.25;
 pub(crate) const SUPER_OFFSET_EM: f32 = 0.375;
 
+/// The shift of a `sub`/`super` box folded into a shaped run. Only a box
+/// whose own strut stays inside its parent's folds, so the shift never needs
+/// the line box to grow (as in Chromium) and is a pure paint offset. Uses the
+/// bundled metrics, so the decision is available while the run is built.
+pub(crate) fn folded_shift(own: &LayoutStyle, parent: &LayoutStyle) -> Option<f32> {
+    let align = own
+        .vertical_align
+        .filter(|align| matches!(align, crate::VerticalAlign::Sub | crate::VerticalAlign::Super))?;
+    let shift = vertical_align_shift(align, parent, own, 0.0)?;
+    let strut = |style: &LayoutStyle| {
+        let metrics = bundled_face_metrics(resolve_font_family(style.font_family.as_deref()));
+        let (ascent, descent) = fitted_font_box_metrics(style.font_size.unwrap_or(16.0), metrics);
+        let line = used_line_height_with_metrics(style, metrics);
+        let baseline = ascent + ((line - ascent - descent) / 2.0).floor();
+        (baseline, line - baseline)
+    };
+    let (parent_ascent, parent_descent) = strut(parent);
+    let (ascent, descent) = strut(own);
+    (ascent + shift <= parent_ascent + 0.01 && descent - shift <= parent_descent + 0.01)
+        .then_some(shift)
+}
+
 /// Resolve a `vertical-align` value into a baseline-relative shift (positive
 /// raises the box), measured against the inline formatting context's `parent`
 /// style. Returns `None` for the alignments the flex-row stand-in expresses
@@ -4510,10 +4532,16 @@ pub(crate) fn inline_child_ok(
                 return false;
             }
             // A shaped buffer lays every span of a line on one shared
-            // baseline, so a baseline shift (sub, super, a length) cannot be
-            // represented once folded. Keep such a box on the flex-row path,
-            // where layout offsets it from the line baseline.
-            if style.vertical_align.is_some_and(crate::VerticalAlign::is_baseline_shift) {
+            // baseline. A `sub`/`super` box whose strut fits inside its
+            // parent's folds and is moved at paint like a relative inline
+            // (see `folded_shift`); any other baseline shift keeps the box on
+            // the flex-row path, where layout offsets it from the baseline.
+            if style.vertical_align.is_some_and(crate::VerticalAlign::is_baseline_shift)
+                && crate::dom::rendered_parent(tree, cid)
+                    .and_then(|parent| styles.get(&parent))
+                    .and_then(|parent| folded_shift(style, parent))
+                    .is_none()
+            {
                 return false;
             }
             if style.margin != crate::Edges::default()
