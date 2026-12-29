@@ -2257,8 +2257,15 @@ fn text_alignment_does_not_shrink_block_children_or_wrap_inline_block_rows() {
         (row.width - 900.0).abs() < 0.01,
         "text-align must not shrink-wrap an auto-width block child: {row:?}"
     );
+    // Empty inline-blocks put their bottom margin edges (40px down) on the
+    // line baseline, the text-bearing one its first line's baseline (the
+    // 16px face's strut ascent, 14px). It sits 40 - 14 = 26px lower, as in
+    // Chromium; all four stay on one line.
     assert!(
-        items.windows(2).all(|pair| (pair[0].y - pair[1].y).abs() < 0.01),
+        (items[0].y - 26.0).abs() < 0.01
+            && items[1..].windows(2).all(|pair| (pair[0].y - pair[1].y).abs() < 0.01)
+            && items[1..].iter().all(|item| item.y.abs() < 0.01)
+            && items.windows(2).all(|pair| pair[0].x < pair[1].x),
         "inline-block items should share one line when the block has room: {items:?}"
     );
     assert!(
@@ -2568,11 +2575,13 @@ fn inline_block_flex_items_keep_block_inner_flow() {
             && (three.y - 40.0).abs() < 0.01,
         "links: {links:?}, items: {one:?} {two:?} {three:?}"
     );
+    // The chips are baseline-aligned atomic inlines, so the line keeps the
+    // 16px strut's descent below their bottom edges: 24px, as in Chromium.
     assert!(
         (chips.x - 0.0).abs() < 0.01
             && (chips.y - 140.0).abs() < 0.01
             && (chips.width - 90.0).abs() < 0.01
-            && (chips.height - 20.0).abs() < 0.01
+            && (chips.height - 24.0).abs() < 0.01
             && (alpha.x - 0.0).abs() < 0.01
             && (beta.x - 30.0).abs() < 0.01
             && (gamma.x - 60.0).abs() < 0.01,
