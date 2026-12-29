@@ -5,9 +5,12 @@ use crate::types::CdpEvent;
 use crate::util::url_is_file_scheme;
 
 fn parse_target_filter(params: &Value) -> Result<Option<Vec<AutoAttachEntry>>, String> {
-    let Some(raw) = params.get("filter").filter(|raw| !raw.is_null()) else {
+    let Some(raw) = params.get("filter") else {
         return Ok(None);
     };
+    if raw.is_null() {
+        return Ok(None);
+    }
     let items = raw.as_array().ok_or("filter must be an array")?;
     let mut entries = Vec::with_capacity(items.len());
     for item in items {
@@ -27,9 +30,92 @@ fn parse_target_filter(params: &Value) -> Result<Option<Vec<AutoAttachEntry>>, S
     Ok(Some(entries))
 }
 
-/// Open a session on `page_id` for the browser-level subscriber and announce it
-/// with `Target.attachedToTarget`, unless the subscription is gone, does not
-/// match pages, or already attached this page.
+// Auto-attached children belong to the browser scope that created them.
+// Manually attached sessions are deliberately absent from this map.
+fn auto_parent(ctx: &CdpContext, session: &str, page: &str) -> Option<Option<String>> {
+    ctx.auto_attach.iter().find_map(|(parent, sub)| {
+        (sub.attached_pages.get(page).is_some_and(|sid| sid == session))
+            .then(|| parent.clone())
+    })
+}
+
+fn detached_event(session: &str, page: &str, parent: Option<String>) -> CdpEvent {
+    CdpEvent {
+        method: "Target.detachedFromTarget".into(),
+        params: json!({"sessionId":session, "targetId":page}),
+        session_id: parent,
+    }
+}
+
+// Explicit detach, filter changes and disabling a subscription must retire
+// the same session-owned state. Pages and unrelated attachments stay alive.
+fn detach_one(ctx: &mut CdpContext, session: &str, parent: Option<String>) {
+    let Some(page) = ctx.detach_session(session) else { return; };
+    let key = Some(session.to_owned());
+    ctx.dom_sessions.remove(&key);
+    ctx.dom_documents.remove(&key);
+    if ctx.pending_load_sessions.get(&page) == Some(&key) {
+        ctx.pending_load_sessions.remove(&page);
+    }
+    if ctx.pending_beforeunload_close.get(&page) == Some(&key) {
+        ctx.pending_beforeunload_close.remove(&page);
+    }
+    ctx.runtime_enabled_sessions.remove(session);
+    ctx.lifecycle_enabled_sessions.remove(session);
+    ctx.refresh_runtime_event_collection(&page);
+    #[cfg(feature = "render")]
+    ctx.screencasts.remove(session);
+    ctx.pending_events.push(detached_event(session, &page, parent));
+}
+
+fn detach_owned_children(ctx: &mut CdpContext, parent: &Option<String>) {
+    let Some(sub) = ctx.auto_attach.remove(parent) else { return; };
+    let mut children: Vec<_> = sub.attached_pages.into_values().collect();
+    children.sort_unstable();
+    for session in children {
+        detach_one(ctx, &session, parent.clone());
+    }
+}
+
+fn updated_subscription(params: &Value) -> Result<Option<AutoAttachSubscription>, String> {
+    match params.get("autoAttach").and_then(Value::as_bool) {
+        Some(false) => Ok(None),
+        Some(true) => Ok(Some(AutoAttachSubscription {
+            filter: parse_target_filter(params)?,
+            attached_pages: Default::default(),
+        })),
+        None => Err("autoAttach boolean required".into()),
+    }
+}
+
+// While a navigation or capture owns the pages, detach is deferred. Identify
+// only children about to leave so their Fetch pauses can be released first.
+// Invalid filters must never affect the old subscription or its pauses.
+pub(crate) fn retiring_auto_sessions(
+    subscriptions: &std::collections::HashMap<Option<String>, AutoAttachSubscription>,
+    request: &crate::types::CdpRequest,
+) -> Vec<String> {
+    let parent = match request.method.as_str() {
+        "Target.detachFromTarget" => match request.params.get("sessionId").and_then(Value::as_str) {
+            Some(session) => Some(session.to_string()),
+            None => return Vec::new(),
+        },
+        "Target.setAutoAttach" => {
+            match updated_subscription(&request.params) {
+                Ok(None) => {}
+                Ok(Some(sub)) if !sub.matches_page() => {}
+                _ => return Vec::new(),
+            }
+            request.session_id.clone()
+        }
+        _ => return Vec::new(),
+    };
+    let Some(sub) = subscriptions.get(&parent) else { return Vec::new(); };
+    let mut sessions: Vec<_> = sub.attached_pages.values().cloned().collect();
+    sessions.sort_unstable();
+    sessions
+}
+
 fn auto_attach_page(ctx: &mut CdpContext, subscriber: &Option<String>, page_id: &str) {
     if ctx
         .auto_attach
@@ -38,35 +124,42 @@ fn auto_attach_page(ctx: &mut CdpContext, subscriber: &Option<String>, page_id: 
     {
         return;
     }
-    let default_session = format!("{page_id}-session");
-    let session_id = if ctx.sessions.contains_key(&default_session) {
-        ctx.next_target_session(page_id)
-    } else {
-        default_session
-    };
+    let session_id = ctx.next_target_session(page_id);
     ctx.attach_session(session_id.clone(), page_id.to_string());
     if let Some(sub) = ctx.auto_attach.get_mut(subscriber) {
         sub.attached_pages.insert(page_id.to_string(), session_id.clone());
     }
-    let Some(page) = ctx.get_page(page_id) else { return };
-    let params = json!({
-        "sessionId": session_id,
-        "targetInfo": {
-            "targetId": page_id,
-            "type": "page",
-            "title": page.title,
-            "url": page.url_string(),
-            "attached": true,
-            "canAccessOpener": false,
-            "browserContextId": page.context.id,
-        },
-        "waitingForDebugger": false,
-    });
-    let event = match subscriber {
-        Some(parent) => CdpEvent::with_session("Target.attachedToTarget", params, parent.clone()),
-        None => CdpEvent::new("Target.attachedToTarget", params),
-    };
-    ctx.pending_events.push(event);
+    if let Some(page) = ctx.get_page(page_id) {
+        let params = json!({
+            "sessionId": session_id,
+            "targetInfo": {
+                "targetId": page_id,
+                "type": "page",
+                "title": page.title,
+                "url": page.url_string(),
+                "attached": true,
+                "canAccessOpener": false,
+                "browserContextId": page.context.id,
+            },
+            "waitingForDebugger": false,
+        });
+        let event = match subscriber {
+            Some(parent) => CdpEvent::with_session("Target.attachedToTarget", params, parent.clone()),
+            None => CdpEvent::new("Target.attachedToTarget", params),
+        };
+        ctx.pending_events.push(event);
+    }
+}
+
+fn sorted_page_auto_attach_subscribers(ctx: &CdpContext) -> Vec<Option<String>> {
+    let mut subscribers: Vec<Option<String>> = ctx
+        .auto_attach
+        .iter()
+        .filter(|(_, sub)| sub.matches_page())
+        .map(|(session, _)| session.clone())
+        .collect();
+    subscribers.sort();
+    subscribers
 }
 
 pub async fn handle(
@@ -92,6 +185,7 @@ pub async fn handle(
                 }),
             ));
             for page in &ctx.pages {
+                let attached = ctx.sessions.values().any(|pid| pid == &page.id);
                 ctx.pending_events.push(CdpEvent::new(
                     "Target.targetCreated",
                     json!({
@@ -100,7 +194,7 @@ pub async fn handle(
                             "type": "page",
                             "title": page.title,
                             "url": page.url_string(),
-                            "attached": false,
+                            "attached": attached,
                             "canAccessOpener": false,
                             "browserContextId": page.context.id,
                         }
@@ -155,7 +249,7 @@ pub async fn handle(
 
             let committed_document = if let Some(page) = ctx.get_page_mut(&page_id) {
                 if url == "about:blank" || url.is_empty() {
-                    page.navigate_blank();
+                    // create_page_in_context already installed the blank document.
                     // Chrome keeps the new tab's about:blank as the first
                     // session history entry, so history.back() can return to it.
                     page.push_history(page.url_string());
@@ -194,14 +288,7 @@ pub async fn handle(
                 ));
             }
 
-            let mut subscribers: Vec<Option<String>> = ctx
-                .auto_attach
-                .iter()
-                .filter(|(_, sub)| sub.matches_page())
-                .map(|(subscriber, _)| subscriber.clone())
-                .collect();
-            subscribers.sort();
-            for subscriber in subscribers {
+            for subscriber in sorted_page_auto_attach_subscribers(ctx) {
                 auto_attach_page(ctx, &subscriber, &page_id);
             }
 
@@ -276,37 +363,32 @@ pub async fn handle(
                 .get("targetId")
                 .and_then(|v| v.as_str())
                 .ok_or("targetId required")?;
+            if ctx.get_page(target_id).is_none() {
+                return Err("Target not found".to_string());
+            }
             close_target(ctx, target_id);
             Ok(json!({ "success": true }))
         }
         "setAutoAttach" => {
-            let auto_attach = params
-                .get("autoAttach")
-                .and_then(Value::as_bool)
-                .ok_or("autoAttach boolean required")?;
+            // Validate before removing any prior subscription.
+            let updated = updated_subscription(params)?;
             let is_browser_scope = match parent_session_id {
                 None => true,
                 Some(session) => ctx.sessions.get(session).map(String::as_str) == Some("browser"),
             };
-            // A page-level call concerns child targets (workers, frames), which
-            // Obscura does not expose as separate targets.
             if !is_browser_scope {
                 return Ok(json!({}));
             }
-            if !auto_attach {
-                ctx.auto_attach.remove(parent_session_id);
+            let Some(mut subscription) = updated else {
+                detach_owned_children(ctx, parent_session_id);
                 return Ok(json!({}));
+            };
+            if !subscription.matches_page() {
+                detach_owned_children(ctx, parent_session_id);
+            } else if let Some(previous) = ctx.auto_attach.remove(parent_session_id) {
+                subscription.attached_pages = previous.attached_pages;
             }
-            let filter = parse_target_filter(params)?;
-            let attached_pages = ctx
-                .auto_attach
-                .remove(parent_session_id)
-                .map(|sub| sub.attached_pages)
-                .unwrap_or_default();
-            ctx.auto_attach.insert(
-                parent_session_id.clone(),
-                AutoAttachSubscription { filter, attached_pages },
-            );
+            ctx.auto_attach.insert(parent_session_id.clone(), subscription);
             let page_ids: Vec<String> = ctx.pages.iter().map(|page| page.id.clone()).collect();
             for page_id in page_ids {
                 auto_attach_page(ctx, parent_session_id, &page_id);
@@ -315,21 +397,12 @@ pub async fn handle(
         }
         "detachFromTarget" => {
             if let Some(session_id) = params.get("sessionId").and_then(Value::as_str) {
-                let page_id = ctx.detach_session(session_id);
-                ctx.dom_documents.remove(&Some(session_id.to_string()));
-                ctx.runtime_enabled_sessions.remove(session_id);
-                ctx.lifecycle_enabled_sessions.remove(session_id);
-                if let Some(page_id) = page_id {
-                    ctx.refresh_runtime_event_collection(&page_id);
-                    let params = json!({"sessionId": session_id, "targetId": page_id});
-                    let event = match parent_session_id {
-                        Some(parent) => CdpEvent::with_session("Target.detachedFromTarget", params, parent.clone()),
-                        None => CdpEvent::new("Target.detachedFromTarget", params),
-                    };
-                    ctx.pending_events.push(event);
-                }
-                #[cfg(feature = "render")]
-                ctx.screencasts.remove(session_id);
+                let parent = ctx.sessions.get(session_id)
+                    .and_then(|page| auto_parent(ctx, session_id, page))
+                    .unwrap_or_else(|| parent_session_id.clone());
+                // Deliver child detachments before the parent ceases to exist.
+                detach_owned_children(ctx, &Some(session_id.to_owned()));
+                detach_one(ctx, session_id, parent);
             }
             Ok(json!({}))
         }
@@ -348,22 +421,18 @@ pub async fn handle(
                 .get("browserContextId")
                 .and_then(|v| v.as_str())
                 .ok_or("browserContextId required")?;
-            let sessions: Vec<(String, String)> = ctx
+            let sessions: Vec<_> = ctx
                 .sessions
                 .iter()
                 .filter_map(|(session_id, page_id)| {
                     ctx.get_page(page_id)
                         .filter(|page| page.context.id == context_id)
-                        .map(|_| (session_id.clone(), page_id.clone()))
+                        .map(|_| detached_event(session_id, page_id,
+                            auto_parent(ctx, session_id, page_id).flatten()))
                 })
                 .collect();
             let page_ids = ctx.dispose_browser_context(context_id)?;
-            for (session_id, page_id) in sessions {
-                ctx.pending_events.push(CdpEvent::new(
-                    "Target.detachedFromTarget",
-                    json!({ "sessionId": session_id, "targetId": page_id }),
-                ));
-            }
+            ctx.pending_events.extend(sessions);
             for page_id in page_ids {
                 ctx.pending_events.push(CdpEvent::new(
                     "Target.targetDestroyed",
@@ -387,13 +456,14 @@ pub async fn handle(
             match target_id {
                 Some(id) => {
                     let page = ctx.get_page(id).ok_or("Target not found")?;
+                    let attached = ctx.sessions.values().any(|pid| pid == id);
                     Ok(json!({
                         "targetInfo": {
                             "targetId": id,
                             "type": "page",
                             "title": page.title,
                             "url": page.url_string(),
-                            "attached": true,
+                            "attached": attached,
                             "canAccessOpener": false,
                             "browserContextId": page.context.id,
                         }
@@ -429,13 +499,8 @@ pub(crate) fn close_target(ctx: &mut CdpContext, target_id: &str) {
         .collect::<Vec<_>>();
     sessions.sort_unstable();
     for session_id in sessions {
-        ctx.pending_events.push(CdpEvent::new(
-            "Target.detachedFromTarget",
-            json!({
-                "sessionId": session_id,
-                "targetId": target_id,
-            }),
-        ));
+        let parent = auto_parent(ctx, &session_id, target_id).flatten();
+        ctx.pending_events.push(detached_event(&session_id, target_id, parent));
     }
     ctx.pending_events.push(CdpEvent::new(
         "Target.targetDestroyed",
