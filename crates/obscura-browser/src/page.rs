@@ -4124,8 +4124,13 @@ impl Page {
         self.load_event_dispatched = false;
         let timeout = self.navigation_timeout();
         let progress = DocumentProgress::default();
-        let outcome = tokio::time::timeout(timeout,
-            self.navigate_with_wait_post_inner(url, wait, method, body, content_type, referrer, initiator, &progress)).await;
+        // One absolute deadline for the outer timer and the script phase. Two
+        // instants taken a few hundred microseconds apart could land in
+        // different timer ticks, and the outer one then cancelled a document
+        // that was about to be returned as usable (#57).
+        let deadline = tokio::time::Instant::now() + timeout;
+        let outcome = tokio::time::timeout_at(deadline,
+            self.navigate_with_wait_post_inner(url, wait, method, body, content_type, referrer, initiator, &progress, deadline)).await;
         let expired = outcome.is_err();
         let mut result = match outcome {
             Ok(result) => result,
@@ -4585,6 +4590,7 @@ impl Page {
         initial_referrer: &str,
         initial_initiator: Option<&Url>,
         progress: &DocumentProgress,
+        deadline: tokio::time::Instant,
     ) -> Result<(), PageError> {
         self.sync_history_updates();
         // file:// is a local file read. Every client route (CLI, CDP's
@@ -4597,7 +4603,6 @@ impl Page {
                 "file:// navigation is disabled for this browser context: {url_str}"
             )));
         }
-        let deadline = tokio::time::Instant::now() + self.navigation_timeout();
         self.network_events.clear();
         let mut current_url = url_str.to_string();
         let mut current_method = method.to_string();
@@ -7622,6 +7627,38 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn form_navigation_interception_preserves_owning_document_metadata() {
         assert_form_navigation_preserves_owning_document_metadata(false, true, false).await;
+    }
+
+    /// The outer deadline and the script-phase deadline used to be computed a
+    /// few hundred microseconds apart, so about one navigation in eight saw the
+    /// outer timer fire before the parser-blocking wait ended and failed with
+    /// no usable document (#57). Repeat it enough to make that certain.
+    #[tokio::test(flavor = "current_thread")]
+    async fn parser_blocking_script_at_deadline_always_returns_document() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let context = Arc::new(BrowserContext::with_storage_and_network("deadline-race".into(), None, false, None, None, true));
+        for round in 0..80 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/doc", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                socket.read(&mut request).await.unwrap();
+                let html = "<input id=target><script src=/hang></script>";
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+                let (hanging, _) = listener.accept().await.unwrap();
+                std::future::pending::<()>().await;
+                drop(hanging);
+            });
+            let mut page = Page::new("deadline-race".into(), context.clone());
+            page.set_navigation_timeout(std::time::Duration::from_millis(150));
+            let result = page.navigate(&url).await;
+            server.abort();
+            let _ = server.await;
+            assert!(result.is_ok(), "round {round}: {result:?}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
