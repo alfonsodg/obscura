@@ -329,10 +329,9 @@ fn vertical_align_parses_keywords_lengths_and_rejects_invalid_values() {
     }
 }
 
-/// A `vertical-align` shift on inline text is represented per word: the
-/// raised span's glyphs must actually move up while the baseline text
-/// stays on the shared line baseline. The shift is authored as an inline
-/// style so the fixture measures the line-box model alone.
+/// A shifted span's box sits 7.656px above a plain span on the same line
+/// (Chromium: font-size / 3 + 1 at 20px). The shifted box sticks out of the
+/// line box, which stays on the shaped-run path and grows by the overflow.
 #[test]
 fn shifted_span_words_move_against_neighbor_text() {
     let tree = parse_html(
@@ -340,22 +339,12 @@ fn shifted_span_words_move_against_neighbor_text() {
             html,body{margin:0}
             .line{font:20px/23px monospace}
         </style>
-        <div class="line" id="raised">x<span style="vertical-align:super">y</span></div>"#,
+        <div class="line">x<span id="base">y</span><span id="shifted" style="vertical-align:super">z</span></div>"#,
     );
     let laid = layout_dom(&tree, (800.0, 300.0));
-    let raised_div = tree.get_element_by_id("raised").unwrap();
-    let span = tree.children(raised_div)[1];
-    let span_text = tree.children(span)[0];
-    let word_rect = |text_node: obscura_dom::tree::NodeId| -> obscura_render::Rect {
-        let runs = laid.text_runs.get(&text_node).expect("per-word text runs");
-        runs[0].0
-    };
-    // The raised word's box starts at the line-box top and the plain word's
-    // box 7.656px below it (Chromium: 7.656), pixel-rounded to 8.
-    let x_rect = word_rect(tree.children(raised_div)[0]);
-    let y_rect = word_rect(span_text);
-    assert_eq!(x_rect.y, 8.0, "the plain word keeps the line baseline");
-    assert_eq!(x_rect.y - y_rect.y, 8.0, "the raised word moved up by font-size / 3 + 1");
+    let top = |id: &str| laid.inline_fragments[&tree.get_element_by_id(id).unwrap()][0].y;
+    assert_folded(&laid, &tree, "shifted");
+    assert_close(top("base") - top("shifted"), 7.656, "the raised box moved up by font-size / 3 + 1");
 }
 
 /// Stylesheets are the authored path for `vertical-align` on real pages, so
@@ -366,24 +355,16 @@ fn stylesheet_rule_shifts_span_words_like_inline_style() {
         r#"<!doctype html><style>
             html,body{margin:0}
             .line{font:20px/23px monospace}
-            #raised span{vertical-align:super}
+            #shifted{vertical-align:super}
         </style>
-        <div class="line" id="raised">x<span>y</span></div>"#,
+        <div class="line">x<span id="base">y</span><span id="shifted">z</span></div>"#,
     );
     let laid = layout_dom(&tree, (800.0, 300.0));
-    let raised_div = tree.get_element_by_id("raised").unwrap();
-    let span = tree.children(raised_div)[1];
-    let span_text = tree.children(span)[0];
-    let word_rect = |text_node: obscura_dom::tree::NodeId| -> obscura_render::Rect {
-        let runs = laid.text_runs.get(&text_node).expect("per-word text runs");
-        runs[0].0
-    };
-    let x_rect = word_rect(tree.children(raised_div)[0]);
-    let y_rect = word_rect(span_text);
-    assert_eq!(
-        x_rect.y - y_rect.y,
-        8.0,
-        "a cascade rule must shift the span's words like an inline style"
+    let top = |id: &str| laid.inline_fragments[&tree.get_element_by_id(id).unwrap()][0].y;
+    assert_close(
+        top("base") - top("shifted"),
+        7.656,
+        "a cascade rule must shift the span's box like an inline style",
     );
 }
 
@@ -478,4 +459,90 @@ fn default_sup_grows_a_fixed_height_line() {
     let laid = layout_dom(&tree, (800.0, 300.0));
     let height = laid.rects[&tree.get_element_by_id("p").unwrap()].height;
     assert!((height - 28.328).abs() <= 1.0, "line grows to about 28.3, got {height}");
+}
+
+/// A folded box's text is part of its paragraph's shaped run. A box on the
+/// per-word path has its own text runs (and a taffy node per word).
+fn assert_folded(laid: &obscura_render::DomLayout, tree: &obscura_dom::tree::DomTree, id: &str) {
+    let element = tree.get_element_by_id(id).unwrap();
+    for child in tree.children(element) {
+        assert!(
+            !laid.text_runs.contains_key(&child),
+            "{id} left the shaped-run path: its text has per-word runs",
+        );
+    }
+}
+
+/// A `sup`/`sub` that overflows the line by a hair keeps the paragraph on the
+/// shaped-run path and grows the line box by exactly the overflow, as Chromium
+/// does. Taffy rounds the paragraph's own rect, so the line height is read as
+/// the distance between two shifted boxes of the same paragraph (one per line,
+/// split by a `<br>`). Expected values were measured in Chromium 1260.
+#[test]
+fn near_fit_sup_grows_the_line_by_the_overflow_and_stays_folded() {
+    let tree = parse_html(
+        r#"<!doctype html><style>
+            html,body{margin:0}
+            p{margin:0;font:16px/1.5 Arial;width:300px}
+            sup,sub{line-height:1}
+        </style>
+        <p>Text<sup id="a1">[1]</sup> more<br>Text<sup id="a2">[2]</sup> more</p>
+        <p>Text<sup id="f1" style="line-height:1.2">[1]</sup> more<br>Text<sup id="f2" style="line-height:1.2">[2]</sup> more</p>
+        <p style="font:20px/1.2 Arial">Text<sup id="g1" style="font-size:80%">[1]</sup> more<br>Text<sup id="g2" style="font-size:80%">[2]</sup> more</p>
+        <p style="font:20px/1.2 Arial">Text<sup id="h1" style="font-size:12px">[1]</sup> more<br>Text<sup id="h2" style="font-size:12px">[2]</sup> more</p>
+        <p>Text<sub id="b1">2</sub> more<br>Text<sub id="b2">3</sub> more</p>
+        <p>Text<sup id="m1">[1]</sup><sub id="m2">2</sub> more<br>Text<sub id="m3">3</sub> more</p>
+        <p>Text<sup id="n1">[1]<sup id="n2">[2]</sup></sup> more<br>Text<sub id="n3">3</sub> more</p>"#,
+    );
+    let laid = layout_dom(&tree, (800.0, 300.0));
+    let y = |id: &str| {
+        laid.inline_fragments
+            .get(&tree.get_element_by_id(id).unwrap())
+            .and_then(|fragments| fragments.first().copied())
+            .unwrap_or_else(|| panic!("{id} is folded into the paragraph's shaped run"))
+            .y
+    };
+    for id in ["a1", "a2", "f1", "f2", "g1", "g2", "h1", "h2", "b1", "b2", "m1", "m2", "m3", "n1", "n2", "n3"] {
+        assert_folded(&laid, &tree, id);
+    }
+    for (first, second, distance) in [
+        ("a1", "a2", 24.328),
+        ("f1", "f2", 25.328),
+        ("g1", "g2", 25.656),
+        ("h1", "h2", 24.0),
+        ("b1", "b2", 24.0),
+        ("m1", "m3", 34.516),
+        ("m1", "m2", 10.516),
+        ("n1", "n3", 34.515),
+    ] {
+        assert_close(y(second) - y(first), distance, &format!("{first} to {second}"));
+    }
+}
+
+/// The lines of one wrapped paragraph grow only where a shifted box overflows.
+/// Chromium 1260: the lines carrying a sup are 24.328px tall, the sub line and
+/// the plain line 24px.
+#[test]
+fn near_fit_lines_grow_only_where_a_shifted_box_overflows() {
+    let tree = parse_html(
+        r#"<!doctype html><style>
+            html,body{margin:0}
+            p{margin:0;font:16px/1.5 Arial;width:140px}
+            sup,sub{line-height:1}
+        </style>
+        <p id="w">Text<sup id="w1">[1]</sup> aaa bbb ccc ddd eee<sub id="w2">2</sub> fff ggg hhh iii jjj kkk<sup id="w3">[3]</sup> lll mmm nnn ooo</p>"#,
+    );
+    let laid = layout_dom(&tree, (800.0, 300.0));
+    let y = |id: &str| {
+        laid.inline_fragments
+            .get(&tree.get_element_by_id(id).unwrap())
+            .and_then(|fragments| fragments.first().copied())
+            .unwrap_or_else(|| panic!("{id} is folded into the paragraph's shaped run"))
+            .y
+    };
+    for id in ["w1", "w2", "w3"] {
+        assert_folded(&laid, &tree, id);
+    }
+    assert_close(y("w2") - y("w1"), 34.516, "sup line (24.328) then the sub offset");
+    assert_close(y("w3") - y("w1"), 48.328, "sup line plus the plain sub line");
 }

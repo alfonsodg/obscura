@@ -808,10 +808,20 @@ fn layout_unit(value: f32) -> f32 {
     (value * 64.0).floor() / 64.0
 }
 
+/// Strut of a box: its baseline below the line top and the part below the
+/// baseline, with the half-leading floored to a layout pixel like Chromium.
+fn strut_extents(font_size: f32, line: f32, metrics: FaceMetrics) -> (f32, f32) {
+    let (ascent, descent) = fitted_font_box_metrics(font_size, metrics);
+    let baseline = ascent + ((line - ascent - descent) / 2.0).floor();
+    (baseline, line - baseline)
+}
+
 /// The shift of a `sub`/`super` box folded into a shaped run. Only a box
-/// whose own strut stays inside its parent's folds, so the shift never needs
-/// the line box to grow (as in Chromium) and is a pure paint offset. Uses the
-/// bundled metrics, so the decision is available while the run is built.
+/// whose own unshifted strut stays inside its parent's folds. The shifted box
+/// may stick out of the line: [`grow_shifted_lines`] then grows that line box
+/// by exactly the overflow, as Chromium does, and the box itself is a pure
+/// paint offset. Uses the bundled metrics, so the decision is available while
+/// the run is built.
 pub(crate) fn folded_shift(own: &LayoutStyle, parent: &LayoutStyle) -> Option<f32> {
     let align = own
         .vertical_align
@@ -819,15 +829,99 @@ pub(crate) fn folded_shift(own: &LayoutStyle, parent: &LayoutStyle) -> Option<f3
     let shift = vertical_align_shift(align, parent, own, 0.0)?;
     let strut = |style: &LayoutStyle| {
         let metrics = bundled_face_metrics(resolve_font_family(style.font_family.as_deref()));
-        let (ascent, descent) = fitted_font_box_metrics(style.font_size.unwrap_or(16.0), metrics);
-        let line = used_line_height_with_metrics(style, metrics);
-        let baseline = ascent + ((line - ascent - descent) / 2.0).floor();
-        (baseline, line - baseline)
+        strut_extents(
+            style.font_size.unwrap_or(16.0),
+            used_line_height_with_metrics(style, metrics),
+            metrics,
+        )
     };
     let (parent_ascent, parent_descent) = strut(parent);
     let (ascent, descent) = strut(own);
-    (ascent + shift <= parent_ascent + 0.01 && descent - shift <= parent_descent + 0.01)
-        .then_some(shift)
+    (ascent <= parent_ascent + 0.01 && descent <= parent_descent + 0.01).then_some(shift)
+}
+
+/// A folded shifted box on the shaped text: the source bytes it covers and how
+/// far its strut reaches above and below the baseline once shifted, plus the
+/// strut of the block that owns the line.
+#[derive(Clone, Copy, Debug)]
+struct ShiftedRange {
+    start: usize,
+    end: usize,
+    above: f32,
+    below: f32,
+    root_baseline: f32,
+    root_line: f32,
+}
+
+/// Grow the lines of one paragraph that carry a shifted box sticking out of
+/// the line box, by exactly the overflow on each side. cosmic-text centers the
+/// glyph box in the line, so the growth goes into `max_ascent` and
+/// `max_descent` as well: the baseline then moves down by the top overflow.
+fn grow_shifted_lines(
+    lines: &mut [cosmic_text::LayoutLine],
+    paragraph_start: usize,
+    ranges: &[ShiftedRange],
+    default_line_height: f32,
+) {
+    for line in lines {
+        let (Some(first), Some(last)) = (
+            line.glyphs.iter().map(|glyph| glyph.start).min(),
+            line.glyphs.iter().map(|glyph| glyph.end).max(),
+        ) else {
+            continue;
+        };
+        let line_height = line.line_height_opt.unwrap_or(default_line_height);
+        let (mut top, mut bottom) = (0.0f32, 0.0f32);
+        for range in ranges {
+            let (start, end) = (
+                range.start.saturating_sub(paragraph_start),
+                range.end.saturating_sub(paragraph_start),
+            );
+            if range.end <= paragraph_start
+                || start >= last
+                || end <= first
+                || !line.glyphs.iter().any(|glyph| glyph.start >= start && glyph.start < end)
+            {
+                continue;
+            }
+            let above_line = range.root_baseline + (line_height - range.root_line) / 2.0;
+            top = top.max(range.above - above_line);
+            bottom = bottom.max(range.below - (line_height - above_line));
+        }
+        if top > 0.001 || bottom > 0.001 {
+            let (top, bottom) = (top.max(0.0), bottom.max(0.0));
+            line.max_ascent += top;
+            line.max_descent += bottom;
+            line.line_height_opt = Some(line_height + top + bottom);
+        }
+    }
+}
+
+/// Re-lay out the paragraphs of a shaped item that carry shifted boxes so
+/// their lines grow (see [`grow_shifted_lines`]). Only a definite width is
+/// handled; max-content measurement reports the ungrown height.
+fn grow_shifted_item(font_system: &mut FontSystem, item: &mut InlineItem) {
+    let (Some(width), Some(source)) = (item.buffer.size().0, item.owner_text.as_deref()) else {
+        return;
+    };
+    let metrics = item.buffer.metrics();
+    let wrap = item.buffer.wrap();
+    let mono = item.buffer.monospace_width();
+    let tab_width = item.buffer.tab_width();
+    let starts = source_line_starts(&item.buffer, source);
+    for (index, line) in item.buffer.lines.iter_mut().enumerate() {
+        let start = starts.get(index).copied().unwrap_or(0);
+        let layout = line.layout_with_line_widths(
+            font_system,
+            metrics.font_size,
+            width,
+            &[],
+            wrap,
+            mono,
+            tab_width,
+        );
+        grow_shifted_lines(layout, start, &item.shifted, metrics.line_height);
+    }
 }
 
 /// Resolve a `vertical-align` value into a baseline-relative shift (positive
@@ -976,6 +1070,9 @@ pub struct InlineItem {
     owner_text: Option<String>,
     owner_ranges: Vec<OwnerTextRange>,
     owner_boxes: Vec<InlineOwnerBox>,
+    /// Folded `sub`/`super` boxes whose shifted strut may stick out of a line.
+    /// Empty for ordinary IFCs, so shaping pays nothing on that path.
+    shifted: Vec<ShiftedRange>,
     boundary_events: Vec<InlineBoundaryEvent>,
     /// Nonzero used relative-position offsets, projected onto text ranges.
     /// Empty for ordinary IFCs and for nested inlines that remain at their
@@ -2077,6 +2174,7 @@ impl TextEngine {
             collector.clip_fills,
             collector.owner_ranges,
             collector.owner_boxes,
+            collector.shifted,
             collector.boundary_events,
             collector.clear_breaks,
         )
@@ -2134,6 +2232,7 @@ impl TextEngine {
             collector.clip_fills,
             collector.owner_ranges,
             collector.owner_boxes,
+            collector.shifted,
             collector.boundary_events,
             collector.clear_breaks,
         )?;
@@ -2197,6 +2296,7 @@ impl TextEngine {
             collector.clip_fills,
             collector.owner_ranges,
             collector.owner_boxes,
+            collector.shifted,
             collector.boundary_events,
             collector.clear_breaks,
         )
@@ -2213,6 +2313,7 @@ impl TextEngine {
         clip_fills: Vec<ClipTextFill>,
         mut owner_ranges: Vec<OwnerTextRange>,
         mut owner_boxes: Vec<InlineOwnerBox>,
+        mut shifted: Vec<ShiftedRange>,
         mut boundary_events: Vec<InlineBoundaryEvent>,
         clear_breaks: Vec<(usize, crate::Clear)>,
     ) -> Option<usize> {
@@ -2268,6 +2369,11 @@ impl TextEngine {
             owner.start = owner.start.min(text_len);
             owner.end = owner.end.min(text_len);
         }
+        shifted.retain_mut(|range| {
+            range.start = range.start.min(text_len);
+            range.end = range.end.min(text_len);
+            range.start < range.end
+        });
         for event in &mut boundary_events {
             event.position = event.position.min(text_len);
         }
@@ -2536,6 +2642,7 @@ impl TextEngine {
             owner_text,
             owner_ranges,
             owner_boxes,
+            shifted,
             boundary_events,
             relative_owner_ranges: Vec::new(),
             caret_run: None,
@@ -3432,6 +3539,9 @@ struct SpanCtx {
     word_break: crate::WordBreak,
     family: Arc<str>,
     clip_fill: Option<usize>,
+    /// Folded `sub`/`super` raise (negative: lower) accumulated from the
+    /// enclosing boxes, in px.
+    baseline_shift: f32,
 }
 
 struct Collector {
@@ -3440,6 +3550,9 @@ struct Collector {
     owners: Vec<ActiveInlineOwner>,
     owner_ranges: Vec<OwnerTextRange>,
     owner_boxes: Vec<InlineOwnerBox>,
+    shifted: Vec<ShiftedRange>,
+    /// Strut of the block that owns the lines: baseline and line height.
+    root_strut: (f32, f32),
     boundary_events: Vec<InlineBoundaryEvent>,
     clear_breaks: Vec<(usize, crate::Clear)>,
     text_len: usize,
@@ -3461,6 +3574,8 @@ impl Collector {
             owners: Vec::new(),
             owner_ranges: Vec::new(),
             owner_boxes: Vec::new(),
+            shifted: Vec::new(),
+            root_strut: (0.0, 0.0),
             boundary_events: Vec::new(),
             clear_breaks: Vec::new(),
             text_len: 0,
@@ -3566,6 +3681,7 @@ fn base_span_ctx(base: &LayoutStyle, font: ResolvedFont, collector: &mut Collect
     });
     let variations = resolved_font_variations(base, &font);
     let line_height = used_line_height_for_font(base, &font);
+    collector.root_strut = strut_extents(base.font_size.unwrap_or(16.0), line_height, font.metrics);
     SpanCtx {
         font_size: base.font_size.unwrap_or(16.0),
         line_height,
@@ -3589,6 +3705,25 @@ fn base_span_ctx(base: &LayoutStyle, font: ResolvedFont, collector: &mut Collect
         word_break: base.word_break.unwrap_or_default(),
         family: font.family,
         clip_fill,
+        baseline_shift: 0.0,
+    }
+}
+
+/// The shift a folded `sub`/`super` box adds to its text, 0 for any other box.
+/// The box folds only when [`inline_child_ok`] accepted it, so the collector
+/// sees no other baseline shift.
+fn folded_baseline_shift(
+    style: Option<&LayoutStyle>,
+    owns_inline_fragment: bool,
+    parent_font_size: f32,
+) -> f32 {
+    match style
+        .filter(|_| owns_inline_fragment)
+        .and_then(|style| style.vertical_align)
+    {
+        Some(crate::VerticalAlign::Sub) => -sub_offset(parent_font_size),
+        Some(crate::VerticalAlign::Super) => super_offset(parent_font_size),
+        _ => 0.0,
     }
 }
 
@@ -3770,8 +3905,29 @@ fn collect_node_spans(
                 word_break: style.and_then(|s| s.word_break).unwrap_or(ctx.word_break),
                 family: font.family,
                 clip_fill,
+                baseline_shift: ctx.baseline_shift
+                    + folded_baseline_shift(style, owns_inline_fragment, ctx.font_size),
             };
+            let shifted_strut = (child.baseline_shift != ctx.baseline_shift).then(|| {
+                let (baseline, below) = strut_extents(child.font_size, child.line_height, child.font_metrics);
+                (baseline + child.baseline_shift, below - child.baseline_shift)
+            });
             collect_spans(tree, cid, styles, child, out, c, loaded_families);
+            // A box that stays inside the block's own strut never grows a
+            // line, so it costs no re-layout.
+            if let (Some((above, below)), Some(owner)) = (shifted_strut, c.owners.last()) {
+                let (root_baseline, root_below) = c.root_strut;
+                if above > root_baseline + 0.001 || below > root_below + 0.001 {
+                    c.shifted.push(ShiftedRange {
+                        start: owner.start,
+                        end: c.text_len,
+                        above,
+                        below,
+                        root_baseline,
+                        root_line: root_baseline + root_below,
+                    });
+                }
+            }
             if owns_inline_fragment {
                 c.end_owner(cid);
             }
@@ -4104,8 +4260,11 @@ fn shape_with_floats(font_system: &mut FontSystem, item: &mut InlineItem, width:
         // Bound retries by text and exclusion boundaries, even for degenerate fonts.
         let retries = item.buffer.lines[paragraph].text().len() + item.float_bands.len() + 1;
         for _ in 0..retries {
-            let layouts = item.buffer.lines[paragraph].layout_with_line_widths(font_system,
-                metrics.font_size, width, &widths, wrap, mono, tab_width)
+            let paragraph_layout = item.buffer.lines[paragraph].layout_with_line_widths(font_system,
+                metrics.font_size, width, &widths, wrap, mono, tab_width);
+            grow_shifted_lines(paragraph_layout,
+                starts.get(paragraph).copied().unwrap_or(0), &item.shifted, metrics.line_height);
+            let layouts = paragraph_layout
                 .iter().map(|line| (line.line_height_opt.unwrap_or(metrics.line_height).max(0.0),
                     line.w, line.glyphs.iter().map(|glyph| glyph.start).min().unwrap_or(0),
                     line.glyphs.iter().map(|glyph| glyph.end).max().unwrap_or(0)))
@@ -4172,6 +4331,8 @@ fn shape_with_floats(font_system: &mut FontSystem, item: &mut InlineItem, width:
         }
         let layouts = item.buffer.lines[paragraph].layout_with_line_widths(font_system,
             metrics.font_size, width, &widths, wrap, mono, tab_width);
+        grow_shifted_lines(layouts, starts.get(paragraph).copied().unwrap_or(0),
+            &item.shifted, metrics.line_height);
         let mut y = paragraph_y;
         for (line, &(x, top)) in layouts.iter_mut().zip(&positions) {
             line.top_offset = (top - y).max(0.0);
@@ -4192,6 +4353,19 @@ fn shape_with_floats(font_system: &mut FontSystem, item: &mut InlineItem, width:
 /// visual-line boundaries split BufferLines, so ligatures and kerning are not
 /// broken merely because an inline element starts or ends.
 fn shape_with_text_indent(
+    font_system: &mut FontSystem,
+    item: &mut InlineItem,
+    width: Option<f32>,
+    wrap: Wrap,
+) {
+    shape_paragraphs(font_system, item, width, wrap);
+    let floated = width.is_some() && !item.float_bands.is_empty();
+    if !item.shifted.is_empty() && !floated {
+        grow_shifted_item(font_system, item);
+    }
+}
+
+fn shape_paragraphs(
     font_system: &mut FontSystem,
     item: &mut InlineItem,
     width: Option<f32>,
