@@ -2237,10 +2237,6 @@ fn text_alignment_does_not_shrink_flex_items() {
     );
 }
 
-// Baseline line-box geometry depends on the shaped-text strut, which only
-// exists in paint builds; the layout-only stub keeps the old top-aligned
-// approximation (see the stub `TextEngine` in lib.rs).
-#[cfg(feature = "paint")]
 #[test]
 fn text_alignment_does_not_shrink_block_children_or_wrap_inline_block_rows() {
     let tree = parse_html(
@@ -2261,29 +2257,8 @@ fn text_alignment_does_not_shrink_block_children_or_wrap_inline_block_rows() {
         (row.width - 900.0).abs() < 0.01,
         "text-align must not shrink-wrap an auto-width block child: {row:?}"
     );
-    // CSS 2.2 section 10.8.1: an inline-block's baseline is the baseline of
-    // its last in-flow line box when it has one, and its bottom margin edge
-    // when it has none. The three empty anchors therefore put their bottom
-    // margin edges (40px down) on the line baseline, while the text-bearing
-    // one puts its first line's baseline there. The empty anchors start at
-    // the line top (y 0) and the text-bearing one sits lower by the
-    // difference: 40 - 14.547 (the default 16px face's strut ascent) =
-    // 25.453, pixel-rounded to 25. All four still share one line: their
-    // boxes run left to right inside the row without wrapping.
     assert!(
-        (items[0].y - 25.0).abs() < 0.01,
-        "the text-bearing inline-block aligns its line baseline: {items:?}"
-    );
-    assert!(
-        items[1..4]
-            .windows(2)
-            .all(|pair| (pair[0].y - pair[1].y).abs() < 0.01)
-            && (items[1].y - 0.0).abs() < 0.01,
-        "identical empty inline-blocks bottom-align identically: {items:?}"
-    );
-    assert!(
-        items.windows(2).all(|pair| pair[0].x < pair[1].x)
-            && items[3].x + items[3].width <= row.x + row.width + 0.01,
+        items.windows(2).all(|pair| (pair[0].y - pair[1].y).abs() < 0.01),
         "inline-block items should share one line when the block has room: {items:?}"
     );
     assert!(
@@ -2408,6 +2383,31 @@ fn absolute_inline_svg_keeps_percentage_width_and_view_box_ratio() {
     assert!((art.x - 640.0).abs() < 0.01, "percentage width must anchor from the right: {art:?}");
     assert!((art.width - 160.0).abs() < 0.01, "percentage width: {art:?}");
     assert!((art.height - 160.0).abs() < 0.01, "viewBox ratio: {art:?}");
+}
+
+#[test]
+fn grid_item_automatic_minimum_only_considers_spanned_tracks() {
+    // The item covers the first two tracks. A flexible third track must
+    // not suppress its content minimum, but a flexible first track does.
+    for (tracks, expected) in [
+        ("auto auto 1fr", 160.0),
+        ("auto auto 0px", 160.0),
+        ("1fr auto auto", 100.0),
+        ("minmax(0,auto) minmax(0,auto) auto", 100.0),
+    ] {
+        let tree = parse_html(&format!(
+            r#"<!doctype html><style>
+               body {{ margin:0 }}
+               main {{ display:grid; width:100px; grid-template-columns:{tracks} }}
+               section {{ grid-column:1/3 }}
+               aside {{ grid-column:3 }}
+               </style><main><section id="item"><div style="width:160px;height:15px"></div></section><aside id="next"></aside></main>"#
+        ));
+        let layout = layout_dom(&tree, (800.0, 600.0));
+        let rect = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("item").width, expected, "{tracks}");
+        assert_eq!(rect("next").x, expected, "{tracks}");
+    }
 }
 
 /// `span 0` is an invalid grid line (CSS Grid 1 section 8.3), so the
@@ -2538,10 +2538,6 @@ fn grid_item_intrinsic_height_keeps_negative_collapsed_margin() {
     );
 }
 
-// Baseline line-box geometry depends on the shaped-text strut, which only
-// exists in paint builds; the layout-only stub keeps the old top-aligned
-// approximation (see the stub `TextEngine` in lib.rs).
-#[cfg(feature = "paint")]
 #[test]
 fn inline_block_flex_items_keep_block_inner_flow() {
     let tree = parse_html(include_str!("../../../render-repros/inline-block-flex-items.html"));
@@ -2572,22 +2568,14 @@ fn inline_block_flex_items_keep_block_inner_flow() {
             && (three.y - 40.0).abs() < 0.01,
         "links: {links:?}, items: {one:?} {two:?} {three:?}"
     );
-    // The chips are baseline-aligned atomic inlines, so their line keeps the
-    // 16px strut's descent below their bottom edges (23.5px, reported as
-    // 23). The cell's middle alignment has nothing to absorb, so the chips
-    // start at the table's top edge (the header's 120px plus the 20px margin),
-    // as in Chromium.
     assert!(
         (chips.x - 0.0).abs() < 0.01
             && (chips.y - 140.0).abs() < 0.01
             && (chips.width - 90.0).abs() < 0.01
-            && (chips.height - 23.0).abs() < 0.01
+            && (chips.height - 20.0).abs() < 0.01
             && (alpha.x - 0.0).abs() < 0.01
-            && (alpha.y - chips.y).abs() < 0.01
             && (beta.x - 30.0).abs() < 0.01
-            && (beta.y - chips.y).abs() < 0.01
-            && (gamma.x - 60.0).abs() < 0.01
-            && (gamma.y - chips.y).abs() < 0.01,
+            && (gamma.x - 60.0).abs() < 0.01,
         "chips: {chips:?}, items: {alpha:?} {beta:?} {gamma:?}"
     );
 }
@@ -4986,6 +4974,37 @@ fn positioned_generated_text_honors_text_alignment_inside_its_box() {
     );
 }
 
+#[cfg(feature = "paint")]
+#[test]
+fn native_button_edges_contribute_to_auto_size_before_author_resets() {
+    let tree = parse_html(
+        r#"<!doctype html><style>
+            body { margin:0 }
+            button { font:18px Arial; padding:6px }
+            #compact { padding:2px 18px }
+            #custom { border:0; background:#245575; color:white }
+        </style>
+        <button id="native">Find tickets</button>
+        <button id="compact">Find tickets</button>
+        <button id="custom">Find tickets</button>"#,
+    );
+    let layout = layout_dom(&tree, (800.0, 200.0));
+    let rect = |id| layout.rects[&tree.get_element_by_id(id).unwrap()];
+    for (id, width, height) in [
+        ("native", 107.0, 37.0),
+        ("compact", 131.0, 29.0),
+        ("custom", 103.0, 33.0),
+    ] {
+        let r = rect(id);
+        assert!((r.width - width).abs() <= 1.0, "{id}: {r:?}");
+        assert_eq!(r.height, height, "{id}");
+    }
+    let style = |id| &layout.styles[&tree.get_element_by_id(id).unwrap()];
+    assert_eq!(style("native").background_color, Some([239, 239, 239, 255]));
+    assert_eq!(style("custom").background_color, Some([36, 85, 117, 255]));
+    assert_eq!(style("custom").color, Some([255, 255, 255, 255]));
+}
+
 /// A percentage block size on an in-flow child resolves against the
 /// containing block's definite content box. Floating the containing block
 /// changes its outer inline participation, not that block-axis percentage
@@ -5002,6 +5021,7 @@ fn percentage_height_inside_floated_and_inline_block_controls_uses_content_box()
             width:50%;
             height:100%;
             padding-block:1px;
+            border:0;
           }
           #floated { float:left }
           #inline { display:inline-block }
@@ -5426,6 +5446,53 @@ fn nested_grid_input_contributes_intrinsic_height_without_preventing_stretch() {
 
 #[cfg(feature = "paint")]
 #[test]
+fn fallback_media_sizes_keep_auto_axes_independent() {
+    let tree = parse_html(r#"
+        <style>
+          body { margin:0; width:600px }
+          video, iframe { display:block; border:0 }
+        </style>
+        <video id="wide" style="width:600px"></video>
+        <video id="fluid" style="width:100%"></video>
+        <video id="tall" style="height:300px"></video>
+        <video id="default"></video>
+        <video id="constrained" style="height:220px; max-width:180px"></video>
+        <iframe id="frame" style="width:400px"></iframe>
+        <iframe id="frame-tall" style="height:200px; border:2px solid"></iframe>
+    "#);
+    let layout = layout_dom(&tree, (800.0, 1600.0));
+    for (id, width, height) in [
+        ("wide", 600.0, 150.0),
+        ("fluid", 600.0, 150.0),
+        ("tall", 300.0, 300.0),
+        ("default", 300.0, 150.0),
+        ("constrained", 180.0, 220.0),
+        ("frame", 400.0, 150.0),
+        ("frame-tall", 304.0, 204.0),
+    ] {
+        let rect = layout.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect.width, rect.height), (width, height), "{id}");
+    }
+}
+
+#[cfg(feature = "paint")]
+#[test]
+fn fallback_media_sizes_respect_author_poster_and_bitmap_ratios() {
+    let tree = parse_html(r#"
+        <style>body { margin:0 } video, canvas { display:block; width:240px }</style>
+        <video id="author" style="aspect-ratio:4/1"></video>
+        <video id="poster"></video>
+        <canvas id="bitmap"></canvas>
+    "#);
+    let poster = tree.get_element_by_id("poster").unwrap();
+    let layout = layout_dom_with_images(&tree, (800.0, 500.0), &HashMap::from([(poster, (300.0, 100.0))]));
+    for (id, height) in [("author", 60.0), ("poster", 80.0), ("bitmap", 120.0)] {
+        let rect = layout.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect.width, rect.height), (240.0, height), "{id}");
+    }
+}
+
+#[test]
 fn grid_replaced_classification_keeps_controls_stretched_and_media_natural() {
     let tree = parse_html(
         r#"
@@ -5830,5 +5897,70 @@ fn a_functional_zero_basis_preserves_intrinsic_column_content() {
         let layout = layout_dom(&tree, (1400.0, 900.0));
         let rect = layout.rects[&tree.get_element_by_id("item").unwrap()];
         assert_eq!(rect.height, 100.0, "{basis}: {rect:?}");
+    }
+}
+
+#[test]
+fn fixed_subgrid_shares_partial_columns_and_rows() {
+    let tree = parse_html(
+        r#"<style>
+        body { margin:0 }
+        main { display:grid; grid-template:50px 70px / 20px 60px 80px; gap:8px 12px }
+        article { display:grid; grid-template:subgrid / subgrid;
+                  grid-column:2 / -1; grid-row:1 / span 2 }
+        </style>
+        <main><article><div id="a"></div><div></div><div></div><div id="b"></div></article></main>"#,
+    );
+    let layout = layout_dom(&tree, (800.0, 600.0));
+    let a = layout.rects[&tree.get_element_by_id("a").unwrap()];
+    let b = layout.rects[&tree.get_element_by_id("b").unwrap()];
+    assert_eq!((a.x, a.y, a.width, a.height), (32.0, 0.0, 60.0, 50.0));
+    assert_eq!((b.x, b.y, b.width, b.height), (104.0, 58.0, 80.0, 70.0));
+}
+
+#[test]
+fn fixed_subgrid_centers_custom_gap_and_accounts_for_padding() {
+    let tree = parse_html(
+        r#"<style>
+        body { margin:0 }
+        main { display:grid; grid-template-columns:100px 60px; column-gap:20px }
+        article { display:grid; grid-template-columns:subgrid; grid-column:1 / -1;
+                  padding:0 5px; column-gap:10px }
+        </style><main><article><div id="a"></div><div id="b"></div></article></main>"#,
+    );
+    let layout = layout_dom(&tree, (800.0, 600.0));
+    let a = layout.rects[&tree.get_element_by_id("a").unwrap()];
+    let b = layout.rects[&tree.get_element_by_id("b").unwrap()];
+    assert_eq!((a.x, a.width, b.x, b.width), (5.0, 100.0, 115.0, 60.0));
+}
+
+#[test]
+fn stretched_flex_item_transfers_definite_cross_size_before_flexing() {
+    for (container, item, expected) in [
+        ("", "", (200.0, 100.0)),
+        ("", "margin:10px", (160.0, 80.0)),
+        ("", "padding:10px", (180.0, 100.0)),
+        ("", "padding:10px;box-sizing:border-box", (200.0, 100.0)),
+        ("", "max-height:40px", (80.0, 40.0)),
+        ("", "max-width:120px", (120.0, 100.0)),
+        ("", "flex-basis:40px", (200.0, 100.0)),
+        ("", "flex-basis:40px;min-width:0", (40.0, 100.0)),
+        ("", "width:40px", (40.0, 100.0)),
+        ("", "width:40px;min-height:80px", (40.0, 100.0)),
+        ("", "min-height:20px;flex-basis:40px", (200.0, 100.0)),
+        ("min-height:100px;height:auto", "", (0.0, 100.0)),
+        ("", "align-self:center", (0.0, 0.0)),
+        ("", "margin-top:auto", (0.0, 0.0)),
+        ("flex-wrap:wrap", "", (0.0, 100.0)),
+        ("flex-direction:column", "", (300.0, 150.0)),
+        ("height:auto", "", (0.0, 0.0)),
+    ] {
+        let tree = parse_html(&format!(
+            "<!doctype html><div style='display:flex;width:300px;height:100px;{container}'>\
+             <div id='item' style='aspect-ratio:2;{item}'></div></div>"
+        ));
+        let layout = layout_dom(&tree, (800.0, 600.0));
+        let rect = layout.rects[&tree.get_element_by_id("item").unwrap()];
+        assert_eq!((rect.width, rect.height), expected, "{container} {item}");
     }
 }

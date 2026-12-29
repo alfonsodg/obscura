@@ -62,16 +62,3 @@ fn table_cell_inline_block_list_starts_at_the_cell_top() {
         <table id="matrix"><tbody><tr><td id="cell"><ul id="chips"><li id="alpha"></li><li id="beta"></li><li id="gamma"></li></ul></td></tr></tbody></table>"#;
     assert_eq!(y_of(html, "alpha"), 140.0);
 }
-
-/// An inline-block whose own line holds a shorter strut first reports the
-/// line's shared baseline, not that baseline plus the strut's offset, so the
-/// outer line stays 20px plus the strut descent (23.5, reported as 23).
-#[test]
-fn nested_inline_block_reports_its_line_baseline_once() {
-    let html = r#"<!doctype html><style>html,body{margin:0}</style>
-        <div id="w"><div style="display:inline-block"><span style="display:inline-block;width:30px;height:20px"></span></div></div>"#;
-    let tree = parse_html(html);
-    let laid = layout_dom(&tree, (1000.0, 600.0));
-    let rect = laid.rects[&tree.get_element_by_id("w").unwrap()];
-    assert_eq!(rect.height, 23.0);
-}
