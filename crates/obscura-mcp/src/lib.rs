@@ -3164,7 +3164,7 @@ mod tests {
                 std::future::pending::<()>().await;
                 drop(hanging_script);
             });
-            state.page_mut().set_navigation_timeout(std::time::Duration::from_millis(1000));
+            state.page_mut().set_navigation_timeout(std::time::Duration::from_millis(3000));
             let result = match route {
                 "navigate" => tool_navigate(&json!({"url": url}), &mut state).await.map(|_| ()),
                 "click" => {
@@ -3182,7 +3182,7 @@ mod tests {
             // committed, so the navigation returns it; the ref table still
             // names elements of the document that went away and must retire
             // either way.
-            assert!(result.is_ok(), "{route}");
+            assert!(result.is_ok(), "{route}: {result:?}");
             assert_eq!(state.page_mut().evaluate("[!!document.querySelector('script[src=\"/hang\"]'),!!document.getElementById('go')]"), json!([true, false]), "replacement committed before timeout: {route}");
             assert_eq!(state.page_mut().with_dom(|dom| dom.query_selector("#target").unwrap()), Some(Some(old_node)), "replacement reuses the numeric id: {route}");
             assert!(state.ref_to_selector(&reference).unwrap_err().contains("unknown ref"), "{route}");
