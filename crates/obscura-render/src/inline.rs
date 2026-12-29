@@ -792,13 +792,21 @@ pub(crate) fn used_line_height(style: &LayoutStyle) -> f32 {
 /// `ex` unit handling in [`crate::Dimension::resolve`].
 const X_HEIGHT_EM: f32 = 0.528_320_3;
 
-/// Baseline offset a `vertical-align: sub`/`super` box is shifted by, as a
-/// fraction of the parent's font-size. CSS leaves the offset to the user
-/// agent; these match the offsets browsers that use fixed ratios apply
-/// (Chrome 149 lowers `sub` by 0.25em and raises `super` by 0.375em at
-/// 16px, i.e. 4px and 6px).
-pub(crate) const SUB_OFFSET_EM: f32 = 0.25;
-pub(crate) const SUPER_OFFSET_EM: f32 = 0.375;
+/// Baseline offset of a `vertical-align: sub`/`super` box. CSS leaves it to
+/// the user agent; Chromium lowers `sub` by font-size / 5 + 1 and raises
+/// `super` by font-size / 3 + 1 of the parent box, in 1/64 px layout units
+/// (6.328px and 4.2px at 16px).
+pub(crate) fn sub_offset(parent_font_size: f32) -> f32 {
+    layout_unit(parent_font_size / 5.0 + 1.0)
+}
+
+pub(crate) fn super_offset(parent_font_size: f32) -> f32 {
+    layout_unit(parent_font_size / 3.0 + 1.0)
+}
+
+fn layout_unit(value: f32) -> f32 {
+    (value * 64.0).floor() / 64.0
+}
 
 /// The shift of a `sub`/`super` box folded into a shaped run. Only a box
 /// whose own strut stays inside its parent's folds, so the shift never needs
@@ -841,8 +849,8 @@ pub(crate) fn vertical_align_shift(
         crate::VerticalAlign::Baseline
         | crate::VerticalAlign::Top
         | crate::VerticalAlign::Bottom => None,
-        crate::VerticalAlign::Sub => Some(-SUB_OFFSET_EM * parent_font_size),
-        crate::VerticalAlign::Super => Some(SUPER_OFFSET_EM * parent_font_size),
+        crate::VerticalAlign::Sub => Some(-sub_offset(parent_font_size)),
+        crate::VerticalAlign::Super => Some(super_offset(parent_font_size)),
         crate::VerticalAlign::Middle => {
             Some((parent_font_size * X_HEIGHT_EM - box_height) / 2.0)
         }
