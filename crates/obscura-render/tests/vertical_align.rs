@@ -47,7 +47,7 @@ fn assert_close(actual: f32, expected: f32, what: &str) {
 #[test]
 fn baseline_puts_replaced_boxes_on_the_shared_baseline() {
     let tree = parse_html(
-        r#"<style>
+        r#"<!doctype html><style>
             html,body{margin:0}
             .line{font:20px/23px monospace}
         </style>
@@ -79,7 +79,7 @@ fn baseline_puts_replaced_boxes_on_the_shared_baseline() {
 #[test]
 fn vertical_align_keywords_place_replaced_boxes() {
     let tree = parse_html(
-        r#"<style>
+        r#"<!doctype html><style>
             html,body{margin:0}
             .line{font:20px/23px monospace}
             img{width:10px;height:10px}
@@ -127,12 +127,12 @@ fn vertical_align_keywords_place_replaced_boxes() {
         35.0,
         "middle: midpoint at baseline minus half the x-height",
     );
-    // `sub` lowers the box's baseline by 0.25em of the parent font: its
-    // bottom edge lands 5px below the line baseline.
-    assert_eq!(offset("row-sub", "sub"), 35.0, "sub: lowered by 0.25em");
-    // `super` raises by 0.375em of the parent font: unrounded offset 22.5
-    // reports as the pixel-rounded 23 (halves round up).
-    assert_eq!(offset("row-super", "super"), 23.0, "super: raised by 0.375em");
+    // `sub` lowers the box's baseline by the parent font-size / 5 + 1 (as
+    // Chromium does): its bottom edge lands 5px below the line baseline.
+    assert_eq!(offset("row-sub", "sub"), 35.0, "sub: lowered by font-size / 5 + 1");
+    // `super` raises by the parent font-size / 3 + 1 in 1/64px units
+    // (7.65625px): Chromium places the box at 22.344, pixel-rounded to 22.
+    assert_eq!(offset("row-super", "super"), 22.0, "super: raised by font-size / 3 + 1");
     // `text-top` puts the box's top at the parent font box top: 17px fitted
     // ascent above the baseline.
     assert_eq!(offset("row-text-top", "text-top"), 23.0, "text-top: parent font box top");
@@ -147,7 +147,7 @@ fn vertical_align_keywords_place_replaced_boxes() {
 #[test]
 fn vertical_align_lengths_and_percentages_shift_replaced_boxes() {
     let tree = parse_html(
-        r#"<style>
+        r#"<!doctype html><style>
             html,body{margin:0}
             .line{font:20px/23px monospace}
             img{width:10px;height:10px}
@@ -200,7 +200,7 @@ fn vertical_align_lengths_and_percentages_shift_replaced_boxes() {
 #[test]
 fn super_and_sub_shift_text_and_grow_the_line_box() {
     let tree = parse_html(
-        r#"<style>
+        r#"<!doctype html><style>
             html,body{margin:0}
             .line{font:20px/23px monospace}
         </style>
@@ -211,11 +211,11 @@ fn super_and_sub_shift_text_and_grow_the_line_box() {
     let laid = layout_dom(&tree, (800.0, 300.0));
     let height = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()].height;
     assert_eq!(height("plain"), LINE_HEIGHT, "plain text line height");
-    // super raises the shifted words' baseline by 0.375em (7.5px): the line
-    // box grows from 23 to 30.5 unrounded, reported as the pixel-rounded 31
-    // (halves round up) the way Chrome grows it for the same markup.
+    // super raises the shifted words' baseline by font-size / 3 + 1
+    // (7.65625px): the line box grows from 23 to 30.656, as in Chromium,
+    // reported as the pixel-rounded 31.
     assert_eq!(height("raised"), 31.0, "super grows the line box");
-    // sub lowers the shifted words' baseline by 0.25em (5px): the extra
+    // sub lowers the shifted words' baseline by font-size / 5 + 1 (5px): the extra
     // descent below the baseline grows the line box from 23 to 28.
     assert_eq!(height("lowered"), 28.0, "sub grows the line box");
 }
@@ -226,7 +226,7 @@ fn super_and_sub_shift_text_and_grow_the_line_box() {
 #[test]
 fn inline_block_text_participates_through_its_own_baseline() {
     let tree = parse_html(
-        r#"<style>
+        r#"<!doctype html><style>
             html,body{margin:0}
             .line{font:20px/23px monospace}
             img{width:40px;height:40px}
@@ -253,7 +253,7 @@ fn inline_block_text_participates_through_its_own_baseline() {
 #[test]
 fn wrapped_text_lines_keep_their_line_heights() {
     let tree = parse_html(
-        r#"<style>
+        r#"<!doctype html><style>
             html,body{margin:0}
             #two-lines{font:20px/23px monospace;width:40px}
             #anchor{display:inline-block;width:0;height:0}
@@ -274,7 +274,7 @@ fn wrapped_text_lines_keep_their_line_heights() {
 #[test]
 fn vertical_align_parses_keywords_lengths_and_rejects_invalid_values() {
     let tree = parse_html(
-        r#"<style>
+        r#"<!doctype html><style>
             html,body{margin:0}
             #kw{vertical-align:super}
             #baseline-kw{vertical-align:baseline}
@@ -294,7 +294,8 @@ fn vertical_align_parses_keywords_lengths_and_rejects_invalid_values() {
         laid.styles[&tree.get_element_by_id(id).unwrap()].vertical_align
     };
     assert_eq!(align("kw"), Some(VerticalAlign::Super));
-    assert_eq!(align("baseline-kw"), Some(VerticalAlign::Baseline));
+    // An explicit `baseline` is the initial value outside tables.
+    assert_eq!(align("baseline-kw"), None);
     assert_eq!(align("px"), Some(VerticalAlign::Length(obscura_render::Dimension::Px(10.0))));
     assert_eq!(align("em"), Some(VerticalAlign::Length(obscura_render::Dimension::Em(0.5))));
     assert_eq!(
@@ -336,7 +337,7 @@ fn vertical_align_parses_keywords_lengths_and_rejects_invalid_values() {
 #[test]
 fn shifted_span_words_move_against_neighbor_text() {
     let tree = parse_html(
-        r#"<style>
+        r#"<!doctype html><style>
             html,body{margin:0}
             .line{font:20px/23px monospace}
         </style>
@@ -350,14 +351,12 @@ fn shifted_span_words_move_against_neighbor_text() {
         let runs = laid.text_runs.get(&text_node).expect("per-word text runs");
         runs[0].0
     };
-    // The mixed line's baseline sits 24.322px below the line-box top (the
-    // raised word's baseline), so the plain word's box starts 7.5px below
-    // the top (pixel-rounded to 8, halves round up) and the raised word's
-    // box at the top.
+    // The raised word's box starts at the line-box top and the plain word's
+    // box 7.656px below it (Chromium: 7.656), pixel-rounded to 8.
     let x_rect = word_rect(tree.children(raised_div)[0]);
     let y_rect = word_rect(span_text);
     assert_eq!(x_rect.y, 8.0, "the plain word keeps the line baseline");
-    assert_eq!(x_rect.y - y_rect.y, 8.0, "the raised word moved up by 0.375em");
+    assert_eq!(x_rect.y - y_rect.y, 8.0, "the raised word moved up by font-size / 3 + 1");
 }
 
 /// Stylesheets are the authored path for `vertical-align` on real pages, so
@@ -365,7 +364,7 @@ fn shifted_span_words_move_against_neighbor_text() {
 #[test]
 fn stylesheet_rule_shifts_span_words_like_inline_style() {
     let tree = parse_html(
-        r#"<style>
+        r#"<!doctype html><style>
             html,body{margin:0}
             .line{font:20px/23px monospace}
             #raised span{vertical-align:super}
