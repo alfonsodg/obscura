@@ -656,6 +656,7 @@ pub async fn handle(
                 "(function() {{\
                     var el = globalThis._wrap && globalThis._wrap({0});\
                     if (!el || typeof el.getBoundingClientRect !== 'function') return null;\
+                    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return null;\
                     var r = el.getBoundingClientRect();\
                     return [r.left, r.top, r.right, r.top, r.right, r.bottom, r.left, r.bottom,\
                             r.width, r.height];\
@@ -695,6 +696,7 @@ pub async fn handle(
                 "(function() {{\
                     var el = globalThis._wrap && globalThis._wrap({0});\
                     if (!el || typeof el.getBoundingClientRect !== 'function') return null;\
+                    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return null;\
                     var r = el.getBoundingClientRect();\
                     return [r.left, r.top, r.right, r.top, r.right, r.bottom, r.left, r.bottom];\
                 }})()",
@@ -1047,6 +1049,46 @@ mod tests {
             err.contains("Could not compute content quads"),
             "error must match Chrome's message, got: {err}"
         );
+    }
+
+    // #55: an element with no layout box (display:none) is a protocol error in
+    // Chrome, while a laid-out element of zero size still reports its model.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(feature = "render")]
+    async fn box_model_errors_for_display_none_but_not_for_an_empty_block() {
+        let mut ctx = CdpContext::new();
+        let page_id = ctx.create_page();
+        let session = Some(format!("{page_id}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page_id.clone());
+
+        crate::domains::page::handle(
+            "navigate",
+            &json!({ "url": "data:text/html,<div id=h style='display:none'>x</div><div id=e></div>", "waitUntil": "load" }),
+            &mut ctx,
+            &session,
+        )
+        .await
+        .expect("navigate should succeed");
+
+        for (selector, quads_method) in [("#h", "getContentQuads"), ("#h", "getBoxModel")] {
+            let qs = handle("querySelector", &json!({ "selector": selector }), &mut ctx, &session)
+                .await
+                .expect("querySelector should succeed");
+            let nid = qs["nodeId"].as_u64().expect("nodeId");
+            let err = handle(quads_method, &json!({ "nodeId": nid }), &mut ctx, &session)
+                .await
+                .expect_err("a display:none element has no box");
+            assert!(err.contains("Could not compute"), "{quads_method}: {err}");
+        }
+
+        let qs = handle("querySelector", &json!({ "selector": "#e" }), &mut ctx, &session)
+            .await
+            .expect("querySelector should succeed");
+        let nid = qs["nodeId"].as_u64().expect("nodeId");
+        let model = handle("getBoxModel", &json!({ "nodeId": nid }), &mut ctx, &session)
+            .await
+            .expect("an empty laid-out block still has a box model");
+        assert_eq!(model["model"]["height"].as_f64(), Some(0.0));
     }
 
     #[tokio::test]
