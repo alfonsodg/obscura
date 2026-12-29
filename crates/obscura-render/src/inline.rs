@@ -787,6 +787,15 @@ pub(crate) fn used_line_height(style: &LayoutStyle) -> f32 {
     used_line_height_with_metrics(style, bundled_face_metrics(family))
 }
 
+/// The strut (baseline offset from the line top, line height) of `style`
+/// from the bundled face metrics, for decisions taken before fonts load.
+pub(crate) fn bundled_strut(style: &LayoutStyle) -> (f32, f32) {
+    let metrics = bundled_face_metrics(resolve_font_family(style.font_family.as_deref()));
+    let (ascent, descent) = fitted_font_box_metrics(style.font_size.unwrap_or(16.0), metrics);
+    let line = used_line_height_with_metrics(style, metrics);
+    (ascent + ((line - ascent - descent) / 2.0).floor(), line)
+}
+
 type ClipTextFill = (f32, Vec<([u8; 4], Option<f32>)>);
 
 /// Per-glyph flags carried through cosmic-text's metadata. The common
@@ -4446,13 +4455,15 @@ pub(crate) fn inline_child_ok(
                 return false;
             }
             // A shaped buffer lays every span of a line on one shared
-            // baseline, so a non-initial `vertical-align` (which moves the
-            // box relative to that baseline, and can grow the line box)
-            // cannot be represented once folded. Keep such a box on the
-            // flex-row path, where it aligns per the CSS line-box model.
-            if style
-                .vertical_align
-                .is_some_and(|align| align != crate::VerticalAlign::Baseline)
+            // baseline. A `sub`/`super` box that stays inside the parent's
+            // strut folds and is moved at paint like a relative inline; any
+            // other `vertical-align` can grow the line box, so the box stays
+            // on the flex-row path, which aligns it per the line-box model.
+            if style.vertical_align.is_some_and(|align| align != crate::VerticalAlign::Baseline)
+                && crate::dom::rendered_parent(tree, cid)
+                    .and_then(|parent| styles.get(&parent))
+                    .and_then(|parent| crate::line_baseline::folded_shift(style, parent))
+                    .is_none()
             {
                 return false;
             }

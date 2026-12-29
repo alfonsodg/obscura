@@ -8657,7 +8657,13 @@ fn layout_dom_once(
             let relative_offsets = canonical
                 .keys()
                 .filter_map(|&owner| {
-                    folded_inline_relative_offset(tree, owner, &rects, &styles)
+                    folded_inline_relative_offset(
+                        tree,
+                        owner,
+                        &rects,
+                        &styles,
+                        &|id| canonical.contains_key(&id),
+                    )
                         .filter(|offset| *offset != (0.0, 0.0))
                         .map(|offset| (owner, offset))
                 })
@@ -8837,13 +8843,17 @@ fn synthesize_shaped_inline_fragments(
     engine: &crate::inline::TextEngine,
 ) -> HashMap<NodeId, Vec<Rect>> {
     let mut fragments: HashMap<NodeId, Vec<((usize, usize), Rect)>> = HashMap::new();
-    for shaped in engine.inline_owner_line_fragments() {
+    let line_fragments = engine.inline_owner_line_fragments();
+    let owners: HashSet<NodeId> = line_fragments.iter().map(|shaped| shaped.owner).collect();
+    for shaped in line_fragments {
         let Some(style) = styles.get(&shaped.owner) else {
             continue;
         };
         let (ascent, descent) = engine.inline_font_box_metrics(style);
         let Some((relative_x, relative_y)) =
-            folded_inline_relative_offset(tree, shaped.owner, rects, styles)
+            folded_inline_relative_offset(tree, shaped.owner, rects, styles, &|id| {
+                owners.contains(&id)
+            })
         else {
             // Keep the pre-existing Taffy surrogate geometry when an inset
             // cannot be resolved faithfully. Installing a knowingly wrong
@@ -8900,6 +8910,7 @@ fn folded_inline_relative_offset(
     owner: NodeId,
     rects: &HashMap<NodeId, Rect>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
+    folded_owner: &dyn Fn(NodeId) -> bool,
 ) -> Option<(f32, f32)> {
     fn containing_block_size(
         tree: &DomTree,
@@ -8940,6 +8951,16 @@ fn folded_inline_relative_offset(
         };
         if !style.ignores_used_box_sizes() {
             break;
+        }
+        // A folded `sub`/`super` box moves like a relative inline. A box
+        // with its own taffy node was already placed by the line model.
+        if let Some(shift) = Some(id)
+            .filter(|&id| folded_owner(id))
+            .and_then(|id| rendered_parent(tree, id))
+            .and_then(|parent| styles.get(&parent))
+            .and_then(|parent| crate::line_baseline::folded_shift(style, parent))
+        {
+            offset.1 -= shift;
         }
         if style.position == Some(taffy::Position::Relative) && !style.position_sticky {
             let basis = containing_block_size(tree, id, rects, styles);

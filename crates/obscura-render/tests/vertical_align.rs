@@ -387,3 +387,69 @@ fn stylesheet_rule_shifts_span_words_like_inline_style() {
         "a cascade rule must shift the span's words like an inline style"
     );
 }
+
+/// The HTML UA sheet gives `sub` and `sup` their baseline shifts (and one
+/// smaller font size step). Chromium for the same markup: the `sup` line is
+/// 29.656px tall with the plain text 6.656px down, and the `sub` line is
+/// 29px tall with the plain text at the top.
+#[test]
+fn ua_sub_and_sup_shift_their_text() {
+    let tree = parse_html(
+        r#"<!doctype html><style>
+            html,body{margin:0}
+            .line{font:20px/23px monospace}
+        </style>
+        <div class="line" id="sup-line">x<sup id="sup">2</sup></div>
+        <div class="line" id="sub-line">x<sub id="sub">2</sub></div>"#,
+    );
+    let laid = layout_dom(&tree, (800.0, 300.0));
+    let element = |id: &str| tree.get_element_by_id(id).unwrap();
+    assert_eq!(laid.styles[&element("sup")].vertical_align, Some(VerticalAlign::Super));
+    assert_eq!(laid.styles[&element("sub")].vertical_align, Some(VerticalAlign::Sub));
+    let word_y = |line: &str| {
+        let text = tree.children(element(line))[0];
+        laid.text_runs.get(&text).expect("per-word text runs")[0].0.y
+    };
+    let height = |id: &str| laid.rects[&element(id)].height;
+    assert_eq!(height("sup-line"), 30.0, "sup grows the line (29.656)");
+    assert_eq!(word_y("sup-line") - laid.rects[&element("sup-line")].y, 7.0, "plain text at 6.656");
+    assert_eq!(height("sub-line"), 29.0, "sub grows the line below the baseline");
+    assert_eq!(word_y("sub-line") - laid.rects[&element("sub-line")].y, 0.0, "plain text at the top");
+}
+
+/// A `sup`/`sub` whose own strut fits inside the paragraph's keeps the
+/// paragraph on the shaped-run path: the line does not grow and only the
+/// glyphs and the box move. Chromium for the same markup: both lines stay
+/// 25.594px tall, the `sup` box top is at -0.328 and the `sub` box top
+/// 10.187px below its line top.
+#[test]
+fn fitting_sup_and_sub_fold_without_growing_the_line() {
+    let tree = parse_html(
+        r#"<!doctype html><style>
+            html,body{margin:0}
+            p{margin:0;font:16px/1.6 Arial;width:300px}
+            sup,sub{line-height:1}
+        </style>
+        <p id="plain">Text more</p>
+        <p id="p">Text<sup id="s">[1]</sup> more</p>
+        <p id="q">Text<sub id="b">2</sub> more</p>"#,
+    );
+    let laid = layout_dom(&tree, (800.0, 300.0));
+    let element = |id: &str| tree.get_element_by_id(id).unwrap();
+    let rect = |id: &str| laid.rects[&element(id)];
+    // Taffy rounds cumulative edges, so a 25.6px line reports 25 or 26.
+    for id in ["plain", "p", "q"] {
+        assert!((rect(id).height - 25.6).abs() < 1.0, "{id} keeps the 25.6px line");
+    }
+    assert_eq!(rect("q").y - rect("plain").y, 51.0, "no line grew (2 x 25.6, rounded)");
+    let fragment = |id: &str| {
+        laid.inline_fragments
+            .get(&element(id))
+            .and_then(|fragments| fragments.first().copied())
+            .expect("the shifted box is folded into the paragraph's shaped run")
+    };
+    let sup_top = fragment("s").y - rect("p").y;
+    let sub_top = fragment("b").y - rect("q").y;
+    assert!((sup_top + 0.328).abs() < 0.5, "sup box top {sup_top}");
+    assert!((sub_top - 10.187).abs() < 0.5, "sub box top {sub_top}");
+}

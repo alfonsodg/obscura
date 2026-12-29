@@ -35,6 +35,24 @@ fn layout_unit(value: f32) -> f32 {
     (value * 64.0).floor() / 64.0
 }
 
+/// The shift of a `sub`/`super` box folded into a shaped run: only when its
+/// own strut stays inside the parent's, so the line box does not grow and the
+/// shift is a pure paint offset. Bundled metrics keep the decision available
+/// while the run is built.
+pub(crate) fn folded_shift(own: &LayoutStyle, parent: &LayoutStyle) -> Option<f32> {
+    let parent_size = parent.font_size.unwrap_or(16.0);
+    let shift = match own.vertical_align? {
+        VerticalAlign::Sub => -layout_unit(parent_size / 5.0 + 1.0),
+        VerticalAlign::Super => layout_unit(parent_size / 3.0 + 1.0),
+        _ => return None,
+    };
+    let (parent_ascent, parent_line) = crate::inline::bundled_strut(parent);
+    let (ascent, line) = crate::inline::bundled_strut(own);
+    let fits = ascent + shift <= parent_ascent + 0.01
+        && (line - ascent) - shift <= (parent_line - parent_ascent) + 0.01;
+    fits.then_some(shift)
+}
+
 /// One inline line being built: the parent box that owns the line and the
 /// lookups needed to classify its participants.
 pub(crate) struct Line<'a> {

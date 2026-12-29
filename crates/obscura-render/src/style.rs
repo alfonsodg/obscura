@@ -179,12 +179,16 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         // HTML's UA sheet strikes no-longer-accurate or deleted text.
         style.line_through = Some(true);
     } else if tag == "small" || tag == "sub" || tag == "sup" {
-        // HTML's UA sheet sizes these one step below the parent. The
-        // vertical offset of sub/sup is vertical-align work and stays out
-        // of the font-size default.
+        // HTML's UA sheet sizes these one step below the parent, and shifts
+        // sub/sup: `sub { vertical-align: sub }`, `sup { vertical-align: super }`.
         style.font_size = None;
         style.font_size_raw = None;
         style.font_size_expression = Some("smaller".to_string());
+        style.vertical_align = match tag {
+            "sub" => Some(crate::VerticalAlign::Sub),
+            "sup" => Some(crate::VerticalAlign::Super),
+            _ => style.vertical_align,
+        };
     } else if tag == "big" {
         // HTML's UA sheet sizes big one step above the parent.
         style.font_size = None;
@@ -10237,6 +10241,9 @@ mod tests {
             assert_eq!(s.font_size, None, "{tag}");
             assert_eq!(s.font_size_expression.as_deref(), Some("smaller"), "{tag}");
         }
+        assert_eq!(compute_style("sub", None).vertical_align, Some(crate::VerticalAlign::Sub));
+        assert_eq!(compute_style("sup", None).vertical_align, Some(crate::VerticalAlign::Super));
+        assert_eq!(compute_style("small", None).vertical_align, None);
         let big = compute_style("big", None);
         assert_eq!(big.font_size, None);
         assert_eq!(big.font_size_expression.as_deref(), Some("larger"));
