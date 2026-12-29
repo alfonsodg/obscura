@@ -406,7 +406,8 @@ fn ua_sub_and_sup_shift_their_text() {
         assert_eq!(laid.styles[&shifted].vertical_align, Some(align), "{tag}");
         let word_y = |node| laid.text_runs.get(&node).expect("per-word text runs")[0].0.y;
         let raise = word_y(tree.children(row)[0]) - word_y(tree.children(shifted)[0]);
-        assert!((raise - expected).abs() <= 0.5, "{tag}: expected {expected}, got {raise}");
+        // Text runs are pixel-rounded.
+        assert!((raise - expected).abs() <= 1.0, "{tag}: expected {expected}, got {raise}");
     }
 }
 
@@ -447,8 +448,9 @@ fn fitting_sup_and_sub_fold_and_move_by_their_shift() {
     let (q, sup, sub) = measure("");
     assert_eq!(q, plain_q, "the shifted boxes do not grow the first line");
     // font-size / 3 + 1 and font-size / 5 + 1 of the paragraph's 16px font.
-    assert_close(plain_sup - sup, 6.333, "sup raise");
-    assert_close(sub - plain_sub, 4.2, "sub lower");
+    // (6.333 and 4.2 in 1/64px layout units).
+    assert_close(plain_sup - sup, 6.328_125, "sup raise");
+    assert_close(sub - plain_sub, 4.187_5, "sub lower");
 }
 
 /// The #43 shape in quirks mode with a zero-size font (no strut): a 10px
